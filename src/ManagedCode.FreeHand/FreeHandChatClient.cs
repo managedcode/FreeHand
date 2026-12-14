@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using Microsoft.Agents.AI.Compaction;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -31,7 +31,7 @@ public sealed class FreeHandChatClient : DelegatingChatClient
         _options = options;
         _discovery = discovery;
         _meter = new(options);
-        _context = new(options, _meter);
+        _context = new(options, _meter, _cacheKey);
         Tools = _context.Tools().Concat(discovery?.Tools ?? []).ToArray();
     }
 
@@ -50,28 +50,40 @@ public sealed class FreeHandChatClient : DelegatingChatClient
         ChatOptions? options, bool stream, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         using var timeout = Deadline();
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
-        var token = linked.Token;
+        using var linked = timeout is not null && cancellationToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token) : null;
+        var token = linked?.Token ?? timeout?.Token ?? cancellationToken;
         var completed = false;
         try
         {
-            await foreach (var update in ExecuteAsync(input.ToList(), options, stream, token))
-                yield return update;
+            await using var updates = ExecuteAsync(input.ToList(), options, stream, token).GetAsyncEnumerator(token);
+            while (true)
+            {
+                try
+                {
+                    if (!await updates.MoveNextAsync()) break;
+                }
+                catch (OperationCanceledException) when (timeout?.IsCancellationRequested == true && !cancellationToken.IsCancellationRequested)
+                {
+                    throw new FreeHandLimitException(RunLimit.Time);
+                }
+                yield return updates.Current;
+            }
             completed = true;
         }
         finally
         {
             var status = completed ? RunEventKind.Completed :
                 cancellationToken.IsCancellationRequested ? RunEventKind.Cancelled : RunEventKind.Failed;
-            await _meter.NotifyAsync(status, CancellationToken.None, timeout.IsCancellationRequested ? "time" : null);
+            await _meter.NotifyAsync(status, CancellationToken.None, timeout?.IsCancellationRequested == true ? "time" : null);
         }
     }
 
-    private CancellationTokenSource Deadline()
+    private CancellationTokenSource? Deadline()
     {
-        if (_options.TimeLimit is not { } limit) return new();
+        if (_options.TimeLimit is not { } limit) return null;
         var remaining = limit - Usage.Elapsed;
-        if (remaining <= TimeSpan.Zero) throw new FreeHandLimitException("time");
+        if (remaining <= TimeSpan.Zero) throw new FreeHandLimitException(RunLimit.Time);
         return new(remaining, _options.Clock);
     }
 
@@ -82,17 +94,18 @@ public sealed class FreeHandChatClient : DelegatingChatClient
         bool continued = false, compressed = false;
         var usage = new UsageDetails();
         bool reported = false;
-        await _context.SteerAsync(token);
         while (true)
         {
             token.ThrowIfCancellationRequested();
-            var messages = await _context.PrepareAsync(original, token);
             var request = PrepareOptions(options);
-            using var activity = RunMeter.Source.StartActivity("freehand.request", ActivityKind.Internal);
+            var remote = !string.IsNullOrEmpty(request.ConversationId);
+            var canRead = _context.Reader is { } reader && request.Tools?.Contains(reader) == true;
+            var messages = remote ? new List<ChatMessage>(original) :
+                await _context.PrepareAsync(original, canRead, token);
+            _options.Provider?.Prepare(request, messages, _cacheKey);
             _meter.Begin();
-            activity?.SetTag("freehand.step", Usage.Requests);
             await _meter.NotifyAsync(RunEventKind.Calling, token);
-            messages.Add(new(ChatRole.User, _meter.Status()));
+            if (!remote) messages.Add(new(ChatRole.User, _meter.Status()));
             var partial = new StringBuilder();
             bool visible = false, tool = false, delivered = false;
             ChatFinishReason? finish = null;
@@ -111,17 +124,15 @@ public sealed class FreeHandChatClient : DelegatingChatClient
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException && !token.IsCancellationRequested)
                     {
-                        activity?.SetStatus(ActivityStatusCode.Error, ex.GetType().Name);
                         failure = _options.Provider?.Classify(ex) ?? RequestFailure.Other;
-                        if (delivered || failure == RequestFailure.Other) throw;
-                        if (_context.Pending)
+                        if (remote || delivered || failure == RequestFailure.Other) throw;
+                        if (failure == RequestFailure.InvalidContext && _context.Pending)
                         {
                             _context.Rollback();
-                            failure = RequestFailure.InvalidContext;
                         }
-                        else if (failure == RequestFailure.ContextOverflow && !compressed && _options.Archive != null)
+                        else if (failure == RequestFailure.ContextOverflow && !compressed && _options.RecoverOverflow && _options.Archive != null)
                         {
-                            var summaryUsage = await CompactAsync(original, request, token);
+                            var summaryUsage = await CompactAsync(original, messages, request, token);
                             if (summaryUsage != null)
                             {
                                 usage.Add(summaryUsage);
@@ -191,13 +202,13 @@ public sealed class FreeHandChatClient : DelegatingChatClient
                 await _meter.NotifyAsync(RunEventKind.Retrying, token, "empty");
                 continue;
             }
-            if (!continued && !tool && finish == ChatFinishReason.Length && partial.Length > 0)
+            if (!remote && !continued && !tool && request.ResponseFormat is null or ChatResponseFormatText &&
+                finish == ChatFinishReason.Length && visible && partial.Length > 0)
             {
                 continued = true;
                 original.Add(new(ChatRole.Assistant, partial.ToString()));
-                original.Add(new(ChatRole.User, "Continue exactly where the response ended. Do not repeat previous text."));
+                original.Add(new(ChatRole.User, FreeHandInstructions.Continue));
                 await _meter.NotifyAsync(RunEventKind.Retrying, token, "length");
-                await _context.SteerAsync(token);
                 continue;
             }
             if (!delivered) foreach (var item in preamble) yield return item;
@@ -215,7 +226,6 @@ public sealed class FreeHandChatClient : DelegatingChatClient
         var request = source?.Clone() ?? new();
         if (request.Tools is not null && _discovery is not null)
             request.Tools = request.Tools.Where(_discovery.Visible).ToList();
-        _options.Provider?.Prepare(request, _cacheKey);
         return request;
     }
 
@@ -234,56 +244,65 @@ public sealed class FreeHandChatClient : DelegatingChatClient
         }
     }
 
-    private async Task<UsageDetails?> CompactAsync(List<ChatMessage> original, ChatOptions request, CancellationToken token)
+    private async Task<UsageDetails?> CompactAsync(List<ChatMessage> original, List<ChatMessage> prepared,
+        ChatOptions request, CancellationToken token)
     {
-        // Keep the latest request and its tool exchanges together. A single oversized request cannot be
-        // shortened safely without losing user instructions.
-        int preserve = original.FindLastIndex(m => m.Role == ChatRole.User);
-        int start = 0;
-        if (preserve <= 0 || original.Take(preserve).All(m => m.Role == ChatRole.System))
-        {
-            start = preserve + 1;
-            preserve = original.FindLastIndex(m => m.Role == ChatRole.Assistant);
-            if (preserve <= start || !original.Skip(start).Take(preserve - start).Any(m => m.Role == ChatRole.Assistant))
-                throw new FreeHandLimitException("context");
-        }
+        // Only the context view changes. Never send the run meter or the unbounded archive to the reducer.
+        prepared.RemoveAt(prepared.Count - 1);
+        // MAF providers append user-role context (e.g. the todo list) after the actual request.
+        var trailing = prepared.AsEnumerable().Reverse().Where(m => m.Role != ChatRole.System)
+            .TakeWhile(m => m.Role == ChatRole.User).Count();
+        var preserve = Math.Max(1, trailing);
+        if (_options.ContextWindow is not { } window || window < 512 ||
+            prepared.Count(m => m.Role != ChatRole.System) <= preserve)
+            throw new FreeHandLimitException(RunLimit.Context);
 
-        string reference = await _options.Archive!.SaveContextAsync(original, token);
+        var reference = await _options.Archive!.SaveContextAsync(original, token);
         ArgumentException.ThrowIfNullOrWhiteSpace(reference);
         await _meter.NotifyAsync(RunEventKind.Archived, token, "context");
-        var transcript = new StringBuilder();
-        foreach (var message in original.Take(preserve).Skip(start).Where(m => m.Role != ChatRole.System))
-        {
-            transcript.Append(message.Role).Append(' ');
-            foreach (var content in message.Contents)
+        ChatResponse? summary = null;
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo? failure = null;
+        var summaryClient = InnerClient.AsBuilder().Use(
+            getResponseFunc: async (messages, _, next, ct) =>
             {
-                if (content is TextContent text) transcript.Append(text.Text);
-                if (content is FunctionCallContent call) transcript.Append(call.Name).Append(' ').Append(call.CallId);
-                if (content is FunctionResultContent result) transcript.Append(result.CallId).Append(' ').Append(result.Result);
-            }
-            transcript.AppendLine();
-        }
-        if (_options.ContextWindow is not { } window || window < 512)
-            throw new FreeHandLimitException("context");
-        var limit = Math.Min(2048, window / 4);
-        var length = (window - limit - 128) / 2;
-        var source = transcript.Length <= 2 * length ? transcript.ToString() :
-            transcript.ToString(0, length) + "\n[…]\n" + transcript.ToString(transcript.Length - length, length);
-        var summaryOptions = request.Clone();
-        summaryOptions.Instructions = RunContext.SummaryInstructions;
-        summaryOptions.Tools = null;
-        summaryOptions.ToolMode = null;
-        summaryOptions.ResponseFormat = null;
-        summaryOptions.ConversationId = null;
-        summaryOptions.MaxOutputTokens = limit;
-        _meter.Begin();
-        await _meter.NotifyAsync(RunEventKind.Calling, token, "summary");
-        var summary = await InnerClient.GetResponseAsync([new ChatMessage(ChatRole.User, source)], summaryOptions, token);
-        _meter.Record(summary.Usage);
-        await _meter.NotifyAsync(RunEventKind.Usage, token, "summary");
-        if (string.IsNullOrWhiteSpace(summary.Text) || summary.FinishReason == ChatFinishReason.Length)
-            throw new InvalidOperationException("The summary was empty or incomplete.");
-        _context.Compact(original, summary.Text, start, preserve);
+                try
+                {
+                    _meter.Begin();
+                    await _meter.NotifyAsync(RunEventKind.Calling, ct, "summary");
+                    var settings = request.Clone();
+                    settings.Tools = null;
+                    settings.ToolMode = null;
+                    settings.Instructions = null;
+                    settings.ResponseFormat = null;
+                    settings.ConversationId = null;
+                    settings.MaxOutputTokens = Math.Min(2048, window / 4);
+                    summary = await next.GetResponseAsync(messages, settings, ct);
+                    _meter.Record(summary.Usage);
+                    await _meter.NotifyAsync(RunEventKind.Usage, ct, "summary");
+                    if (string.IsNullOrWhiteSpace(summary.Text) || summary.FinishReason == ChatFinishReason.Length)
+                        throw new InvalidOperationException("The summary was empty or incomplete.");
+                    return summary;
+                }
+                catch (Exception ex)
+                {
+                    // MAF restores excluded groups when summarization fails. Propagate the original failure.
+                    failure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
+                    throw;
+                }
+            }, getStreamingResponseFunc: null).Build();
+#pragma warning disable MAAI001
+        // MAF keeps each tool call and its results atomic. Only the summary input is bounded proactively.
+        var bounded = summaryClient.AsBuilder().UseChatReducer(new ContextWindowCompactionStrategy(
+            window, Math.Min(window / 4, 2048), toolEvictionThreshold: 1, truncationThreshold: 1)
+            .AsChatReducer()).Build();
+        var reducer = new SummarizationCompactionStrategy(bounded, CompactionTriggers.Always,
+            minimumPreservedGroups: preserve, summarizationPrompt: FreeHandInstructions.Summary,
+            target: CompactionTriggers.Never).AsChatReducer();
+        var reduced = (await reducer.ReduceAsync(prepared, token)).ToArray();
+#pragma warning restore MAAI001
+        failure?.Throw();
+        if (summary is null) throw new FreeHandLimitException(RunLimit.Context);
+        _context.Compact(original, reduced);
         return summary.Usage;
     }
 }

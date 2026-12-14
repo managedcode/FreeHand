@@ -1,10 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <Description>Planning, bounded todo loops and OpenTelemetry for Microsoft Agent Framework.</Description>
+    <Description>Microsoft Agent Framework HarnessAgent extensions for FreeHand recovery, tool discovery and run budgets.</Description>
     <IsPackable>true</IsPackable>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Microsoft.Agents.AI" />
+    <PackageReference Include="Microsoft.Agents.AI.Harness" />
     <ProjectReference Include="../ManagedCode.FreeHand/ManagedCode.FreeHand.csproj" />
 
   </ItemGroup>

@@ -1,9 +1,10 @@
+using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
 
 namespace ManagedCode.FreeHand;
 
 public enum RequestFailure { Other, InvalidContext, ContextOverflow, RejectedImage, RejectedReasoning }
-public enum RunEventKind { Calling, Usage, Retrying, Archived, Progress, Steering, Completed, Failed, Cancelled }
+public enum RunEventKind { Calling, Usage, Retrying, Archived, Completed, Failed, Cancelled }
 
 public sealed record RunUsage(int Requests, long Input, long CachedInput, long Output, long Total,
     long LastContext, decimal? CostUsd, TimeSpan Elapsed);
@@ -20,7 +21,7 @@ public interface IRunArchive
 
 public interface IRequestPolicy
 {
-    void Prepare(ChatOptions options, string cacheKey);
+    void Prepare(ChatOptions options, IList<ChatMessage> messages, string cacheKey);
     RequestFailure Classify(Exception error);
 }
 
@@ -36,15 +37,19 @@ public sealed record FreeHandOptions
     public IRequestPolicy? Provider { get; init; }
     public IRunArchive? Archive { get; init; }
     public int OutputCharacters { get; init; } = 40_000;
-    public Func<CancellationToken, ValueTask<IReadOnlyList<ChatMessage>>>? ReadSteeringAsync { get; init; }
+    public bool RecoverOverflow { get; init; } = true;
+    /// <summary>For standalone MEAI callers that reconstruct clients. MAF supplies its own AgentSession.StateBag.</summary>
+    public AgentSessionStateBag? SessionState { get; init; }
     public Func<RunEvent, CancellationToken, ValueTask>? ObserveAsync { get; init; }
     public bool AllowContextEditing { get; init; }
     public int MaxRequests { get; init; } = 64;
 }
 
-public sealed class FreeHandLimitException(string limit) : InvalidOperationException($"Run limit reached ({limit}).")
+public enum RunLimit { Requests, Time, Cost, Context }
+
+public sealed class FreeHandLimitException(RunLimit limit) : InvalidOperationException($"Run limit reached ({limit}).")
 {
-    public string Limit { get; } = limit;
+    public RunLimit Limit { get; } = limit;
 }
 
 public sealed class EmptyResponseException() : InvalidOperationException("The model returned no usable output after three retries.");

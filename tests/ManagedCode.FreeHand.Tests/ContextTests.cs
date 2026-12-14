@@ -5,6 +5,69 @@ namespace ManagedCode.FreeHand.Tests;
 public sealed class ContextTests
 {
     [Test]
+    public async Task RecreatedClientRestoresOnlyTheMatchingCompactedPrefixAsync()
+    {
+        await using var host = await ModelHost.StartAsync(s => s
+            .Fails(400, "context_length_exceeded", "maximum context length exceeded")
+            .Responds("Checkpoint 19").Responds("confirmed").Responds("done").Responds("different"));
+        var archive = new SessionArchive();
+        var run = ModelHost.Settings() with { Archive = archive, SessionState = new() };
+        List<ChatMessage> history = [new(ChatRole.User, "initial ticket"),
+            new(ChatRole.Assistant, "replied") { AdditionalProperties = new() { ["field"] = "untouched" } },
+            new(ChatRole.User, "check the receipt")];
+        using var first = new FreeHandChatClient(host.OpenAI(), run);
+        var response = await first.GetResponseAsync(history);
+        history.AddRange(response.Messages);
+        history.Add(new(ChatRole.User, "finish"));
+        using var second = new FreeHandChatClient(host.OpenAI(), run);
+        await second.GetResponseAsync(history);
+        await Assert.That(history[1].AdditionalProperties!.Count).IsEqualTo(1);
+        await Assert.That(archive.Contexts.Count).IsEqualTo(1);
+        await Assert.That(host.Requests.Last()).Contains("Checkpoint 19");
+        await Assert.That(host.Requests.Last()).DoesNotContain("initial ticket");
+        await Assert.That(host.Requests.Last()).Contains("finish");
+        history[0] = new(ChatRole.User, "another ticket");
+        await second.GetResponseAsync(history);
+        await Assert.That(host.Requests.Last()).DoesNotContain("Checkpoint 19");
+        await Assert.That(host.Requests.Last()).Contains("another ticket");
+    }
+
+    [Test]
+    public async Task ArchiveRequiresAnAccessibleReaderBeforeClippingAsync()
+    {
+        await using var host = await ModelHost.StartAsync(s => s.Responds("received"));
+        var archive = new SessionArchive();
+        using var client = new FreeHandChatClient(host.OpenAI(),
+            ModelHost.Settings() with { Archive = archive, OutputCharacters = 256 });
+        ChatMessage[] input = [new(ChatRole.User, "read the full result"),
+            new(ChatRole.Assistant, [new FunctionCallContent("call_text", "read")]),
+            new(ChatRole.Tool, [new FunctionResultContent("call_text", new string('a', 500) + "middle" + new string('b', 500))])];
+        await client.GetResponseAsync(input);
+        await Assert.That(archive.Outputs.Any()).IsFalse();
+        await Assert.That(host.Requests.Single()).Contains("middle");
+        await Assert.That(host.Requests.Single()).DoesNotContain("read_run_output");
+    }
+
+    [Test]
+    public async Task AChargedSummaryCannotStartAnUnaffordableReplayAsync()
+    {
+        await using var host = await ModelHost.StartAsync(s => s
+            .Fails(400, "context_length_exceeded", "maximum context length")
+            .Responds("shortened").Responds("over budget"));
+        using var client = new FreeHandChatClient(host.OpenAI(), ModelHost.Settings() with
+        {
+            Archive = new SessionArchive(),
+            CostLimitUsd = .02m,
+            ReadCostUsd = () => .01m * host.Requests.Count
+        });
+        ChatMessage[] input = [new(ChatRole.User, "old work"), new(ChatRole.Assistant, "done"), new(ChatRole.User, "continue")];
+        var failure = await Assert.That(async () => await client.GetResponseAsync(input)).Throws<FreeHandLimitException>();
+        await Assert.That(failure?.Limit).IsEqualTo(RunLimit.Cost);
+        await Assert.That(host.Requests.Count).IsEqualTo(2);
+        await Assert.That(host.Requests.Last()).Contains("## Goal");
+    }
+
+    [Test]
     public async Task OverflowArchivesThenSummarizesAndKeepsTheNextTurnCompactAsync()
     {
         await using var host = await ModelHost.StartAsync(s => s
@@ -12,22 +75,37 @@ public sealed class ContextTests
             .Responds("Objective: invoice. Completed work: verified. Remaining: confirm.")
             .Responds("confirmed").Responds("done"));
         var archive = new SessionArchive();
-        using var client = new FreeHandChatClient(host.OpenAI(), ModelHost.Settings() with { Archive = archive });
+        using var pipeline = host.OpenAI().AsBuilder().UseFreeHand(ModelHost.Settings() with { Archive = archive }).Build();
+        var client = pipeline.GetRequiredService<FreeHandChatClient>();
         List<ChatMessage> input = [new(ChatRole.User, "original ticket"), new(ChatRole.Assistant, "verified"),
             new(ChatRole.User, "please confirm")];
         var first = await client.GetStreamingResponseAsync(input).ToChatResponseAsync();
         await Assert.That(first.Text).IsEqualTo("confirmed");
+        await Assert.That(input[1].AdditionalProperties).IsNull();
         input.AddRange(first.Messages);
         input.Add(new(ChatRole.User, "finish"));
         var last = await client.GetResponseAsync(input);
         await Assert.That(last.Text).IsEqualTo("done");
         await Assert.That(archive.Contexts.Single().Value.First().Text).IsEqualTo("original ticket");
         await Assert.That(host.Requests[1]).Contains("original ticket");
-        await Assert.That(host.Requests[1]).Contains("constraints");
+        await Assert.That(host.Requests[1]).Contains("## Constraints");
         await Assert.That(host.Requests[2]).Contains("please confirm");
         await Assert.That(host.Requests[3]).DoesNotContain("original ticket");
         await Assert.That(host.Requests[3]).Contains("Objective: invoice");
         await Assert.That(client.Usage.Requests).IsEqualTo(4);
+    }
+
+    [Test]
+    public async Task FailedSummaryNeverResendsTheOriginalOrLosesTheArchiveAsync()
+    {
+        await using var host = await ModelHost.StartAsync(s => s
+            .Fails(400, "context_length_exceeded", "maximum context length exceeded").Responds(" "));
+        var archive = new SessionArchive();
+        using var client = host.OpenAI().AsBuilder().UseFreeHand(ModelHost.Settings() with { Archive = archive }).Build();
+        ChatMessage[] history = [new(ChatRole.User, "first ticket"), new(ChatRole.Assistant, "verified"), new(ChatRole.User, "next")];
+        await Assert.That(async () => await client.GetResponseAsync(history)).Throws<InvalidOperationException>();
+        await Assert.That(host.Requests.Count).IsEqualTo(2);
+        await Assert.That(archive.Contexts.Count).IsEqualTo(1);
     }
 
     [Test]
@@ -71,8 +149,9 @@ public sealed class ContextTests
             new(ChatRole.Assistant, [new FunctionCallContent("call_get", "get")]),
             new(ChatRole.Tool, [new FunctionResultContent("call_get", output)])
         ];
-        await client.GetResponseAsync(input);
-        await client.GetResponseAsync(input);
+        var options = new ChatOptions { Tools = [.. client.Tools] };
+        await client.GetResponseAsync(input, options);
+        await client.GetResponseAsync(input, options);
         var reference = archive.Outputs.Single();
         await Assert.That(host.Requests.First()).Contains(reference);
         await Assert.That(host.Requests.First()).Contains("head");

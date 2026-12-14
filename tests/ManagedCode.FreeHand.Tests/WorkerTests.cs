@@ -1,4 +1,4 @@
-using System.Text;
+using Microsoft.Agents.AI.Tools.Shell;
 using System.Text.Json;
 using Microsoft.Extensions.AI;
 
@@ -12,23 +12,32 @@ public sealed class WorkerTests
     public async Task LocalCommandCapturesItsOutputExactlyOnceAsync(bool background)
     {
         var archive = new SessionArchive();
-        var command = OperatingSystem.IsWindows()
-            ? new WorkerCommand("version", Path.Combine(Environment.SystemDirectory, "cmd.exe"),
-                ["/d", "/c", "echo 42"], Environment.CurrentDirectory, new Dictionary<string, string>())
-            : new WorkerCommand("version", "/bin/echo", ["42"], Environment.CurrentDirectory, new Dictionary<string, string>());
-        await using var scope = new WorkerCommands([command], TimeSpan.FromSeconds(15), async (id, output, error, ct) =>
+        const string command = "echo 42";
+        async Task<WorkerResult> RunAsync(string id, TimeSpan timeout, CancellationToken ct)
         {
-            using var stdout = new StreamReader(output, Encoding.UTF8);
-            using var stderr = new StreamReader(error, Encoding.UTF8);
-            var values = await Task.WhenAll(stdout.ReadToEndAsync(ct), stderr.ReadToEndAsync(ct));
-            return await archive.SaveOutputAsync(id, string.Concat(values), ct);
-        }, CancellationToken.None);
+            await using var executor = new LocalShellExecutor(new LocalShellExecutorOptions
+            {
+                Mode = ShellMode.Stateless,
+                CleanEnvironment = true,
+                Policy = new ShellPolicy(custom: request => request.Command == command ?
+                    ShellPolicyOutcome.Allow : ShellPolicyOutcome.Deny("Unknown command.")),
+                Timeout = timeout
+            });
+            var result = await executor.RunAsync(command, ct);
+            var reference = await archive.SaveOutputAsync(id, result.Stdout + result.Stderr, ct);
+            return new(id, result.TimedOut ? "timed_out" : result.ExitCode == 0 ? "completed" : "failed",
+                result.ExitCode, reference, result.FormatForModel());
+        }
+        await using var scope = new WorkerCommands(
+            new Dictionary<string, Func<string, TimeSpan, CancellationToken, Task<WorkerResult>>> { ["version"] = RunAsync },
+            TimeSpan.FromSeconds(15), CancellationToken.None);
         async Task<WorkerResult> InvokeAsync(string name, bool detached)
         {
             var result = (JsonElement)(await scope.Shell.InvokeAsync(new AIFunctionArguments
             { ["command"] = name, ["timeoutSeconds"] = 10, ["background"] = detached }))!;
             return result.Deserialize<WorkerResult>(JsonSerializerOptions.Web)!;
         }
+        await Assert.That(async () => await scope.Shell.InvokeAsync(new() { ["command"] = "version", ["timeoutSeconds"] = 16, ["background"] = false })).Throws<ArgumentOutOfRangeException>();
         var started = await InvokeAsync("version", background);
         var done = await InvokeAsync(started.Id, false);
         await Assert.That(done.Status).IsEqualTo("completed");

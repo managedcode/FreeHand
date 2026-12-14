@@ -1,52 +1,72 @@
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Logging;
 
 namespace ManagedCode.FreeHand.AgentFramework;
 
-// MAF currently marks its mode and loop APIs as experimental.
-#pragma warning disable MAAI001
+#pragma warning disable MAAI001, MEAI001
 public static class FreeHandAgent
 {
-    public const string Plan = "plan";
     public const string Execute = "execute";
 
-    /// <summary>Keep custom providers, instructions, approval requirements, and history owned by the caller.</summary>
-    public static AIAgent CreateAgent(this FreeHandChatClient client, ChatClientAgentOptions options,
-        int maxIterations, string initialMode = Execute)
+    /// <summary>Opt in to the built-in execute mode and todo evaluator on a fresh harness configuration.</summary>
+    public static HarnessAgentOptions WithTodoLoop(this HarnessAgentOptions options, int maxIterations)
     {
+        ArgumentNullException.ThrowIfNull(options);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxIterations);
-        if (initialMode is not (Plan or Execute)) throw new ArgumentOutOfRangeException(nameof(initialMode));
-        var settings = options.Clone();
-        var chat = settings.ChatOptions?.Clone() ?? new();
-        chat.Tools = [.. chat.Tools ?? [], .. client.Tools];
-        settings.ChatOptions = chat;
-        settings.AIContextProviders =
-        [
-            ..settings.AIContextProviders ?? [],
-            new TodoProvider(),
-            new AgentModeProvider(new AgentModeProviderOptions
-            {
-                DefaultMode = initialMode,
-                Modes =
-                [
-                    new(Plan, "Clarify the objective and prepare a todo list. Ask for approval before execution."),
-                    new(Execute, "For multi-step work, track outstanding tasks and complete them after verifying results.")
-                ],
-                DisableModeSetTool = true
-            })
-        ];
-        return client.AsAIAgent(settings).WithTodoLoop(maxIterations);
+        options.DisableTodoProvider = false;
+        options.DisableAgentModeProvider = false;
+        options.AgentModeProviderOptions ??= new() { DefaultMode = Execute, DisableModeSetTool = true };
+        var evaluators = options.LoopEvaluators?.ToList() ?? [];
+        if (!evaluators.OfType<TodoCompletionLoopEvaluator>().Any())
+            evaluators.Add(new TodoCompletionLoopEvaluator(new() { Modes = [Execute] }));
+        options.LoopEvaluators = evaluators;
+        options.LoopAgentOptions ??= new();
+        options.LoopAgentOptions.MaxIterations = maxIterations;
+        return options;
     }
 
-    /// <summary>Compose over an existing agent with a TodoProvider, including MAF HarnessAgent.</summary>
-    public static AIAgent WithTodoLoop(this AIAgent agent, int maxIterations)
+    /// <summary>Configure a fresh, run-scoped HarnessAgentOptions. MAF owns sessions, skills, approval,
+    /// injection, tool invocation, loop evaluation and telemetry. Supply an explicit skills source on servers.</summary>
+    public static AIAgent AsFreeHandAgent(this IChatClient model, HarnessAgentOptions options, FreeHandOptions run,
+        ILoggerFactory? loggerFactory = null, bool enableTools = true, ToolDiscovery? discovery = null)
     {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxIterations);
-        var loop = new LoopAgent(agent,
-            new TodoCompletionLoopEvaluator(new() { Modes = [Execute] }),
-            new LoopAgentOptions { MaxIterations = maxIterations });
-        return loop.AsBuilder().UseOpenTelemetry(FreeHandChatClient.SourceName,
-            configure: telemetry => telemetry.EnableSensitiveData = false).Build();
+        ArgumentNullException.ThrowIfNull(model);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(run);
+        if (!enableTools && discovery is not null)
+            throw new ArgumentException("Discovery requires tools.", nameof(discovery));
+
+        // The host may select its own proactive strategy. Never summarize the same request twice.
+        var proactive = options.DisableCompaction is not true && (options.CompactionStrategy is not null ||
+            options.MaxContextWindowTokens.HasValue && options.MaxOutputTokens.HasValue);
+        run = run with
+        {
+            ContextWindow = run.ContextWindow ?? options.MaxContextWindowTokens,
+            RecoverOverflow = run.RecoverOverflow && !proactive
+        };
+        if (discovery is not null && options.ChatOptions?.Tools?.OfType<HostedToolSearchTool>().Any() is true)
+            throw new ArgumentException("Choose native hosted search or local discovery, never both.", nameof(discovery));
+        var client = model.AsBuilder().UseFreeHand(run, discovery).Build();
+        // HarnessAgent copies its settings at construction. Keep run-bound functions out of the host template.
+        var original = (options.ChatOptions, options.HarnessInstructions, options.OpenTelemetrySourceName);
+        try
+        {
+            options.HarnessInstructions ??= FreeHandInstructions.Default;
+            options.OpenTelemetrySourceName ??= FreeHandChatClient.SourceName;
+            if (enableTools)
+            {
+                var chat = options.ChatOptions?.Clone() ?? new();
+                var helpers = client.GetRequiredService<FreeHandChatClient>().Tools;
+                chat.Tools = [.. chat.Tools ?? [], .. helpers];
+                options.ChatOptions = chat;
+            }
+            return client.AsHarnessAgent(options, loggerFactory);
+        }
+        finally
+        {
+            (options.ChatOptions, options.HarnessInstructions, options.OpenTelemetrySourceName) = original;
+        }
     }
 }
-#pragma warning restore MAAI001
+#pragma warning restore MAAI001, MEAI001

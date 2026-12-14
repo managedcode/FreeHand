@@ -1,8 +1,8 @@
 using System.ClientModel;
 using Anthropic.Exceptions;
-using Anthropic.Models.Messages;
+using CacheControlEphemeral = Anthropic.Models.Messages.CacheControlEphemeral;
 using Microsoft.Extensions.AI;
-using OpenAI.Chat;
+using ChatCompletionOptions = OpenAI.Chat.ChatCompletionOptions;
 using OpenAI.Responses;
 
 namespace ManagedCode.FreeHand.Providers;
@@ -14,8 +14,34 @@ public sealed class ProviderPolicy(ProviderProtocol protocol) : IRequestPolicy
 {
     // The OpenAI SDK exposes the Chat Completions extension field through JSON Patch.
 #pragma warning disable OPENAI001, SCME0001
-    public void Prepare(ChatOptions options, string cacheKey)
+    public void Prepare(ChatOptions options, IList<ChatMessage> messages, string cacheKey)
     {
+        if (protocol == ProviderProtocol.AnthropicMessages)
+        {
+            // Cache the last real block, before the changing meter. The SDK keeps ownership of model and output limits.
+            for (int i = messages.Count - 1; i >= 0; --i)
+            {
+                if (messages[i].Contents.Count == 0) continue;
+                var block = messages[i].Contents[^1];
+                if (block.AdditionalProperties?.Values.Any(value => value is CacheControlEphemeral) == true) return;
+                AIContent? copy = block switch
+                {
+                    TextContent text => new TextContent(text.Text),
+                    FunctionResultContent result => new FunctionResultContent(result.CallId, result.Result)
+                    { Exception = result.Exception },
+                    _ => null
+                };
+                if (copy is null) continue;
+                copy.AdditionalProperties = block.AdditionalProperties?.Clone();
+                var message = messages[i].Clone();
+                message.RawRepresentation = null;
+                message.Contents = [.. message.Contents];
+                message.Contents[^1] = copy.WithCacheControl(new CacheControlEphemeral());
+                messages[i] = message;
+                break;
+            }
+            return;
+        }
         var existing = options.RawRepresentationFactory;
         options.RawRepresentationFactory = client =>
         {
@@ -25,23 +51,12 @@ public sealed class ProviderPolicy(ProviderProtocol protocol) : IRequestPolicy
                 case ProviderProtocol.OpenAIResponses when previous is null or CreateResponseOptions:
                     var response = (CreateResponseOptions?)previous ?? new();
                     response.PromptCacheKey = cacheKey;
+                    if (previous is null && options.ConversationId is null) response.StoredOutputEnabled = false;
                     return response;
                 case ProviderProtocol.OpenAIChat when previous is null or ChatCompletionOptions:
                     var chat = (ChatCompletionOptions?)previous ?? new();
                     chat.Patch.Set("$.prompt_cache_key"u8, cacheKey);
                     return chat;
-                case ProviderProtocol.AnthropicMessages when previous is MessageCreateParams parameters:
-                    return parameters with { CacheControl = parameters.CacheControl ?? new CacheControlEphemeral() };
-                case ProviderProtocol.AnthropicMessages when previous is null:
-                    return new MessageCreateParams
-                    {
-                        CacheControl = new CacheControlEphemeral(),
-                        Messages = [],
-                        Model = options.ModelId ?? client.GetService<ChatClientMetadata>()?.DefaultModelId
-                            ?? throw new InvalidOperationException("Anthropic requires a model."),
-                        MaxTokens = options.MaxOutputTokens
-                            ?? throw new InvalidOperationException("Anthropic requires an output token limit.")
-                    };
                 default:
                     throw new InvalidOperationException("Native request options do not match the provider protocol.");
             }
@@ -64,7 +79,7 @@ public sealed class ProviderPolicy(ProviderProtocol protocol) : IRequestPolicy
             Has("context window") || Has("too many input tokens")) return RequestFailure.ContextOverflow;
         if (Has("image") || Has("vision")) return RequestFailure.RejectedImage;
         if (Has("reasoning") || Has("thinking block") || Has("thinking.signature")) return RequestFailure.RejectedReasoning;
-        if (Has("invalid_request_error") || Has("messages") || Has("invalid context")) return RequestFailure.InvalidContext;
+        if (Has("invalid context") || Has("invalid message") || Has("invalid role")) return RequestFailure.InvalidContext;
         return RequestFailure.Other;
     }
 }

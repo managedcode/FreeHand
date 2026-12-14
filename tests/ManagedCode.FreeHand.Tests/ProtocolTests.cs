@@ -34,17 +34,37 @@ public sealed class ProtocolTests
     }
 
     [Test]
-    public async Task AnthropicUsesAutomaticCacheBoundaryAsync()
+    public async Task RemoteResponsesHistoryDoesNotAccumulateLocalMetersAsync()
+    {
+        await using var host = await ModelHost.StartAsync(s => s.Responds("first").Responds("second"));
+        using var client = new FreeHandChatClient(host.OpenAI(true), ModelHost.Settings(ProviderProtocol.OpenAIResponses));
+#pragma warning disable OPENAI001
+        var first = await client.GetResponseAsync("start", new ChatOptions
+        {
+            RawRepresentationFactory = _ => new OpenAI.Responses.CreateResponseOptions { StoredOutputEnabled = true }
+        });
+#pragma warning restore OPENAI001
+        await Assert.That(first.ConversationId).IsNotNull();
+        var next = await client.GetResponseAsync("finish", new ChatOptions { ConversationId = first.ConversationId });
+        await Assert.That(next.Text).Contains("second");
+        await Assert.That(host.Requests.Last()).Contains("previous_response_id");
+        await Assert.That(host.Requests.Last()).DoesNotContain("[Step ");
+    }
+
+    [Test]
+    public async Task AnthropicUsesNativeCacheBoundaryAndConfiguredClientBudgetAsync()
     {
         await using var host = await ModelHost.StartAsync(s => s.Responds("ok"), ModelHost.Claude);
         using var sdk = host.Anthropic();
         using var client = new FreeHandChatClient(sdk.AsIChatClient(ModelHost.Claude, 64),
             ModelHost.Settings(ProviderProtocol.AnthropicMessages));
-        var answer = await SendAsync(client, new() { ModelId = ModelHost.Claude, MaxOutputTokens = 64 }, true);
+        var answer = await SendAsync(client, new() { ModelId = ModelHost.Claude }, true);
         await Assert.That(answer.Text).IsEqualTo("ok");
         var wire = JsonSerializer.Deserialize<JsonElement>(host.Requests.Single());
-        await Assert.That(wire.GetProperty("cache_control").GetProperty("type").GetString()).IsEqualTo("ephemeral");
-        await Assert.That(wire.GetProperty("messages").GetArrayLength()).IsGreaterThan(0);
+        await Assert.That(wire.GetProperty("max_tokens").GetInt32()).IsEqualTo(64);
+        var content = wire.GetProperty("messages")[0].GetProperty("content")[0];
+        await Assert.That(content.GetProperty("cache_control").GetProperty("type").GetString()).IsEqualTo("ephemeral");
+        await Assert.That(content.GetProperty("text").GetString()).IsEqualTo("work");
     }
 
     private static Task<ChatResponse> SendAsync(IChatClient client, ChatOptions options, bool stream) =>
@@ -94,7 +114,8 @@ public sealed class ProtocolTests
             Clock = clock,
             TimeLimit = TimeSpan.FromSeconds(1)
         });
-        await Assert.That(async () => await client.GetResponseAsync("work")).Throws<OperationCanceledException>();
+        var timeout = await Assert.That(async () => await client.GetResponseAsync("work")).Throws<FreeHandLimitException>();
+        await Assert.That(timeout?.Limit).IsEqualTo(RunLimit.Time);
         await Assert.That(host.Requests.Count).IsEqualTo(1);
     }
 
@@ -107,9 +128,12 @@ public sealed class ProtocolTests
         await Assert.That(host.Requests.Count).IsEqualTo(1);
     }
     [Test]
-    public async Task OutputLimitContinuesOnceWithoutReplayingTheFirstHalfAsync()
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task LengthLimitContinuesOnlyUnstructuredTextAsync(bool structured)
     {
-        await using var host = await ModelHost.StartAsync(s => s.Responds("part one").Responds(" part two"));
+        var firstPart = structured ? """{"part":1}""" : "part one";
+        await using var host = await ModelHost.StartAsync(s => s.Responds(firstPart).Responds(" part two"));
         // LlmTestServer Chat Completions always sends stop for text. Apply a local output cap
         // at the MEAI boundary to exercise continuation through the real HTTP client.
         using var provider = host.OpenAI().AsBuilder().Use(getResponseFunc: async (messages, options, next, token) =>
@@ -119,10 +143,11 @@ public sealed class ProtocolTests
             return response;
         }, getStreamingResponseFunc: null).Build();
         using var client = new FreeHandChatClient(provider, ModelHost.Settings());
-        var result = await client.GetResponseAsync("finish this");
-        await Assert.That(string.Concat(result.Messages.Select(m => m.Text))).IsEqualTo("part one part two");
-        await Assert.That(host.Requests.Count).IsEqualTo(2);
-        await Assert.That(host.Requests[1]).Contains("part one");
+        var options = new ChatOptions { ResponseFormat = structured ? ChatResponseFormat.Json : ChatResponseFormat.Text };
+        var result = await client.GetResponseAsync("finish this", options);
+        await Assert.That(string.Concat(result.Messages.Select(m => m.Text))).IsEqualTo(structured ? firstPart : "part one part two");
+        await Assert.That(host.Requests.Count).IsEqualTo(structured ? 1 : 2);
+        if (!structured) await Assert.That(host.Requests[1]).Contains("part one");
         await Assert.That(result.FinishReason).IsEqualTo(ChatFinishReason.Length);
     }
 

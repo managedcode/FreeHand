@@ -4,11 +4,7 @@ updates:
     directory: /
     schedule:
       interval: weekly
-  - package-ecosystem: uv
+  - package-ecosystem: nuget
     directory: /
-    schedule:
-      interval: weekly
-  - package-ecosystem: npm
-    directory: /desktop
     schedule:
       interval: weekly

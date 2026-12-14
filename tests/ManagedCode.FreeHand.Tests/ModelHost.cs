@@ -18,7 +18,7 @@ using OpenAI;
 
 namespace ManagedCode.FreeHand.Tests;
 
-internal sealed class ModelHost(WebApplication app, HttpClient http, List<string> requests) : IAsyncDisposable
+internal sealed class ModelHost(WebApplication app, HttpClient http, List<string> requests, string modelId) : IAsyncDisposable
 {
     internal const string Model = "gpt-4.1-mini";
     internal const string Claude = "claude-sonnet-4-5";
@@ -51,7 +51,7 @@ internal sealed class ModelHost(WebApplication app, HttpClient http, List<string
         await server.StartAsync();
         var client = server.GetTestClient();
         client.DefaultRequestHeaders.Add(LlmTestServerConversationHeaders.Id, "test-conversation");
-        return new(server, client, bodies);
+        return new(server, client, bodies, model);
     }
 
 #pragma warning disable OPENAI001
@@ -63,7 +63,7 @@ internal sealed class ModelHost(WebApplication app, HttpClient http, List<string
             Transport = new HttpClientPipelineTransport(http),
             RetryPolicy = new ClientRetryPolicy(0)
         });
-        return responses ? sdk.GetResponsesClient().AsIChatClient(Model) : sdk.GetChatClient(Model).AsIChatClient();
+        return responses ? sdk.GetResponsesClient().AsIChatClient(modelId) : sdk.GetChatClient(modelId).AsIChatClient();
     }
 #pragma warning restore OPENAI001
 
