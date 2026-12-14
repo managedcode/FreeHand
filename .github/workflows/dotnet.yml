@@ -1,0 +1,64 @@
+name: FreeHand .NET
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: freehand-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5.4.0
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet build ManagedCode.FreeHand.slnx -c Release
+      - run: dotnet test --solution ManagedCode.FreeHand.slnx -c Release --no-build
+      - run: dotnet pack ManagedCode.FreeHand.slnx -c Release --no-build -o artifacts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: artifacts/*.nupkg
+          if-no-files-found: error
+  release:
+    needs: verify
+    if: github.repository == 'managedcode/FreeHand' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: artifacts
+      - uses: actions/setup-dotnet@v5.4.0
+        with:
+          dotnet-version: 10.0.x
+      - name: Publish verified packages
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          set -eu
+          test -n "$NUGET_API_KEY"
+          test "$(find artifacts -name '*.nupkg' | wc -l)" -eq 3
+          dotnet nuget push 'artifacts/*.nupkg' --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          version=$(basename "$(find artifacts -name 'ManagedCode.FreeHand.[0-9]*.nupkg')" .nupkg)
+          tag=v${version#ManagedCode.FreeHand.}
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" artifacts/*.nupkg --target "$GITHUB_SHA" --title "ManagedCode.FreeHand $tag" --notes "MEAI, MAF and provider packages for .NET 10."
+          fi

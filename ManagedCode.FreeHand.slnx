@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/ManagedCode.FreeHand/ManagedCode.FreeHand.csproj" />
+    <Project Path="src/ManagedCode.FreeHand.AgentFramework/ManagedCode.FreeHand.AgentFramework.csproj" />
+    <Project Path="src/ManagedCode.FreeHand.Providers/ManagedCode.FreeHand.Providers.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/ManagedCode.FreeHand.Tests/ManagedCode.FreeHand.Tests.csproj" />
+  </Folder>
+</Solution>

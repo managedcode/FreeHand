@@ -17,3 +17,9 @@ node_modules/
 # Self-contained desktop CLI build output
 /desktop/runtime/
 /desktop/.pyinstaller/
+
+# .NET
+**/bin/
+**/obj/
+**/TestResults/
+/artifacts/
