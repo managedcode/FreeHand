@@ -11,6 +11,7 @@
     <PackageVersion Include="ManagedCode.LlmTestServer.Hosting" Version="1.0.7" />
     <PackageVersion Include="ManagedCode.LlmTestServer.Client" Version="1.0.7" />
     <PackageVersion Include="Microsoft.AspNetCore.TestHost" Version="10.0.14" />
+    <PackageVersion Include="Microsoft.Extensions.TimeProvider.Testing" Version="11.1.0" />
     <PackageVersion Include="TUnit" Version="1.92.1" />
   </ItemGroup>
 </Project>

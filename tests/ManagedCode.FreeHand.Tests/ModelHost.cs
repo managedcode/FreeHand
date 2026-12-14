@@ -24,7 +24,8 @@ internal sealed class ModelHost(WebApplication app, HttpClient http, List<string
     internal const string Claude = "claude-sonnet-4-5";
     internal IReadOnlyList<string> Requests => requests;
 
-    internal static async Task<ModelHost> StartAsync(Action<LlmTestServerScenarioBuilder> scenario, string model = Model)
+    internal static async Task<ModelHost> StartAsync(Action<LlmTestServerScenarioBuilder> scenario, string model = Model,
+        Action? requestStarted = null)
     {
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
@@ -42,7 +43,9 @@ internal sealed class ModelHost(WebApplication app, HttpClient http, List<string
                 bodies.Add(await reader.ReadToEndAsync());
                 context.Request.Body.Position = 0;
             }
-            await next();
+            var processing = next();
+            if (context.Request.Method == "POST") requestStarted?.Invoke();
+            await processing;
         });
         server.MapLlmTestServer();
         await server.StartAsync();

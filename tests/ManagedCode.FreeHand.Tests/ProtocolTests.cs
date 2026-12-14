@@ -86,9 +86,12 @@ public sealed class ProtocolTests
     [Test]
     public async Task DeadlineCancelsActiveHttpRequestAsync()
     {
-        await using var host = await ModelHost.StartAsync(s => s.Responds("late").DelaysBy(9000));
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+        await using var host = await ModelHost.StartAsync(s => s.Responds("late").DelaysBy(9000),
+            requestStarted: () => clock.Advance(TimeSpan.FromSeconds(2)));
         using var client = new FreeHandChatClient(host.OpenAI(), ModelHost.Settings() with
         {
+            Clock = clock,
             TimeLimit = TimeSpan.FromSeconds(1)
         });
         await Assert.That(async () => await client.GetResponseAsync("work")).Throws<OperationCanceledException>();
