@@ -6,7 +6,7 @@ This fork is unaffiliated with Microsoft and keeps the original [MIT license](LI
 
 This C# implementation adapts the [original project](https://github.com/microsoft/FreeHand/tree/a5e3ebefb17393649549ff855551e4fd74bccadc)
 for **Microsoft Agent Framework (MAF)** and **Microsoft.Extensions.AI (MEAI)**. The packages add prompt caching,
-context recovery, request metering and on-demand tool discovery to existing .NET applications.
+context recovery, saved tool outputs and request metering to existing .NET applications.
 
 [![Build and test](https://github.com/managedcode/FreeHand/actions/workflows/dotnet.yml/badge.svg)](https://github.com/managedcode/FreeHand/actions/workflows/dotnet.yml)
 [![NuGet](https://img.shields.io/nuget/v/ManagedCode.FreeHand)](https://www.nuget.org/packages/ManagedCode.FreeHand)
@@ -15,7 +15,7 @@ context recovery, request metering and on-demand tool discovery to existing .NET
 
 | Package | What it provides |
 | --- | --- |
-| ManagedCode.FreeHand | A run-scoped Microsoft.Extensions.AI client, recovery, usage, context editing and tool discovery |
+| ManagedCode.FreeHand | A run-scoped Microsoft.Extensions.AI client, recovery, usage, saved outputs and context editing |
 | ManagedCode.FreeHand.Providers | Native OpenAI Chat, Responses and Anthropic Messages request policies |
 | ManagedCode.FreeHand.AgentFramework | Extensions for MAF HarnessAgentOptions and IChatClient |
 
@@ -56,7 +56,7 @@ var run = new FreeHandOptions
 {
     SessionScope = scope,
     ContextWindow = modelWindow,
-    Archive = authorizedArchive,
+    Files = authorizedFiles,
     Provider = new ProviderPolicy(ProviderProtocol.OpenAIChat)
 };
 
@@ -65,11 +65,12 @@ var options = new HarnessAgentOptions
     DisableFileMemory = true,
     DisableWebSearch = true,
     DisableCompaction = true,
+    FileAccessStore = authorizedFiles,
+    FileAccessProviderOptions = new() { DisableWriteTools = true },
     AgentSkillsSource = new AgentInMemorySkillsSource(authorizedSkills),
     ChatOptions = new() { Instructions = "Verify the order and summarize the outcome." }
 };
-var agent = model.AsFreeHandAgent(options.WithTodoLoop(4), run,
-    discovery: new ToolDiscovery(authorizedFunctions));
+var agent = model.AsFreeHandAgent(options.WithTodoLoop(4), run);
 var session = await agent.CreateSessionAsync();
 var result = await agent.RunAsync(question, session);
 Console.WriteLine(result.Text);
@@ -94,9 +95,11 @@ var response = await client.GetResponseAsync(question, new ChatOptions
 Console.WriteLine(middleware.Usage);
 ```
 
-Use MEAI's `HostedToolSearchTool` when the selected provider and model support hosted search.
-For other providers, optional `ToolDiscovery` exposes matching schemas on the next step.
-Keep functions in one catalog only. Discovery affects visibility. Each tool enforces its own authorization.
+For large tool catalogs use MEAI's `HostedToolSearchTool` when the provider and model support hosted search.
+For other providers add the [ManagedCode.MCPGateway](https://github.com/managedcode/MCPGateway) meta-tools
+(`gateway_tools_search`, `gateway_tool_invoke`) through `IMcpGateway`. The tool list then stays the same on every step,
+so the provider keeps the cached prompt prefix. Keep tools that need approval in the direct tool list.
+FreeHand never changes the tools a request carries.
 
 ## Context and resource limits
 
@@ -104,18 +107,24 @@ Keep functions in one catalog only. Discovery affects visibility. Each tool enfo
   `AgentRunOptions.AdditionalProperties` and read it from `AIAgent.CurrentRunContext` inside tools.
   Use `AgentSession.StateBag` for conversation state. Steering is appended as user input.
 - Set `Provider` at the SDK boundary. Anthropic uses its native content cache extension and preserves SDK defaults.
-  MAF stores compacted prefixes in the session state bag. Standalone MEAI hosts can pass the same
-  `AgentSessionStateBag` as `SessionState` when recreating the client for a conversation.
   Cache hits depend on the provider and the matching prefix. Usage uses provider counts, including retries.
 - Use `ReadCostUsd` for the host's priced cumulative usage. The client stops before the next request.
   The billing host must reserve the current request before sending it to guarantee a hard spending cap.
-- Supply `IRunArchive` to preserve context on overflow and keep full tool text behind scoped references.
-  Set the actual model context window. After overflow the native MAF `SummarizationCompactionStrategy`
-  runs as a MEAI `IChatReducer` and produces one summary for a single replay. A host that configures
-  proactive MAF compaction keeps that strategy as the sole reducer. Summary failures surface to the host.
+- Set the actual model context window. After the provider rejects a context as too long, FreeHand summarizes once
+  with the native MAF `SummarizationCompactionStrategy` through a MAF `CompactionProvider`, which keeps the compacted
+  history in the session state for every later request and run. Recovery needs an Agent Framework session. Without one,
+  or when nothing older than the current request is left to summarize, the overflow ends the run with
+  `FreeHandLimitException(RunLimit.Context)`. A host that configures proactive MAF compaction keeps that strategy
+  as the sole compaction. Summary failures surface to the host.
+- Supply `Files`, an Agent Framework `AgentFileStore` such as the ManagedCode.FileContext
+  `ManagedCodeStorageFileStore`, and give the model the MAF file access tools over the same store, for example through
+  `HarnessAgentOptions.FileAccessStore`, which `AsFreeHandAgent` uses when `Files` is not set. Then outputs larger than
+  `OutputCharacters` (40,000 by default) keep their head and tail in context, and the complete text is saved under
+  `freehand/outputs/`. The conversation that recovery replaces is saved under `freehand/contexts/`, and the summary names
+  that file. The model reads the lines it needs with `file_access_read_lines`. Without such a reader, outputs stay whole.
 - Editing is opt-in. The model can shorten older assistant notes only. Rejected edits roll back.
-  Outputs larger than 40,000 characters are reduced to the head and tail when an archive is configured.
-- The client repairs unpaired calls, removes rejected images or reasoning on a classified request error,
+  Accepted edits are kept in the Agent Framework session, so later runs send the shortened notes.
+- The client repairs calls left without a result (calls the provider ran itself keep their own results), removes rejected images or reasoning on a classified request error,
   retries empty replies up to three times, and continues truncated text once. It never retries a partially
   delivered stream or invokes a failed tool on its own.
 - Subscribe to the MAF OpenTelemetry source and retry meter named `ManagedCode.FreeHand`.
@@ -128,7 +137,8 @@ Keep functions in one catalog only. Discovery affects visibility. Each tool enfo
 named command delegates. It never starts processes. See [the executable example](tests/ManagedCode.FreeHand.Tests/WorkerTests.cs)
 for [MAF LocalShellExecutor](https://learn.microsoft.com/en-us/agent-framework/integrations/by-component/tools/shell-tools?pivots=programming-language-csharp)
 with a clean environment and an exact local policy. The host sets the executor timeout, controls output retention
-and disposes the scope at task end. Only supply authorized commands for the current workspace.
+and disposes the scope at task end. A status check waits for the job at most `timeoutSeconds` and reports `running`
+when the job continues. Disposal cancels every job and waits for them at most the configured maximum duration. Only supply authorized commands for the current workspace.
 The host owns isolation. The model chooses a name and cannot supply executable text or environment variables.
 
 ## Build and verify

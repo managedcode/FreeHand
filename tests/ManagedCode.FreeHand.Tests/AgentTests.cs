@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json;
 using ManagedCode.FreeHand.AgentFramework;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
@@ -9,10 +10,9 @@ namespace ManagedCode.FreeHand.Tests;
 public sealed class AgentTests
 {
     [Test]
-    public async Task ToolDiscoveryPreservesNativeRunPropertiesAndSteeringAsync()
+    public async Task ToolLoopKeepsOneCachedToolListAndPreservesRunPropertiesAndSteeringAsync()
     {
         await using var host = await ModelHost.StartAsync(s => s
-            .CallsTool("tool_search", """{"query":"invoice"}""", "call_search")
             .CallsTool("invoice_status", "{}", "call_status")
             .Responds("verified"));
         var traces = new System.Collections.Concurrent.ConcurrentBag<Activity>();
@@ -29,10 +29,10 @@ public sealed class AgentTests
             actual = AIAgent.CurrentRunContext?.RunOptions?.AdditionalProperties?["routing"] as string;
             return "paid";
         }, "invoice_status", "Read the authorized invoice.");
-        var catalog = new ToolDiscovery([tool]);
         using var model = host.OpenAI();
         var run = ModelHost.Settings() with
         {
+            AllowContextEditing = true,
             ObserveAsync = async (e, ct) =>
             {
                 if (e.Kind != RunEventKind.Usage || e.Usage.Requests != 1) return;
@@ -41,7 +41,10 @@ public sealed class AgentTests
                 await injection.EnqueueMessagesAsync(current.Session!, [new(ChatRole.User, "check the receipt")], ct);
             }
         };
-        var agent = model.AsFreeHandAgent(Harness().WithTodoLoop(3), run, discovery: catalog);
+        var options = Harness().WithTodoLoop(3);
+        options.ChatOptions!.Instructions = string.Join(' ', Enumerable.Repeat("stable invoice policy", 1200));
+        options.ChatOptions.Tools = [tool];
+        var agent = model.AsFreeHandAgent(options, run);
         var session = await agent.CreateSessionAsync();
         var answer = await agent.RunAsync("look up the invoice", session, new AgentRunOptions
         {
@@ -49,18 +52,21 @@ public sealed class AgentTests
         });
         await Assert.That(answer.Text).Contains("verified");
         await Assert.That(actual).IsEqualTo("internal-tenant-reference");
-        await Assert.That(host.Requests.Count).IsEqualTo(3);
-        await Assert.That(host.Requests[0]).Contains("tool_search");
-        await Assert.That(host.Requests[0]).DoesNotContain("invoice_status");
-        await Assert.That(host.Requests[0]).Contains("todos_add");
-        await Assert.That(host.Requests[1]).Contains("invoice_status");
+        await Assert.That(host.Requests.Count).IsEqualTo(2);
+        var tools = host.Requests.Select(r => JsonSerializer.Deserialize<JsonElement>(r).GetProperty("tools").GetRawText()).ToArray();
+        await Assert.That(tools[1]).IsEqualTo(tools[0]);
+        await Assert.That(tools[0]).Contains("invoice_status");
+        await Assert.That(tools[0]).Contains("todos_add");
+        await Assert.That(tools[0]).Contains("context_shorten");
         await Assert.That(host.Requests[1]).Contains("check the receipt");
-        await Assert.That(host.Requests[2]).Contains("paid");
+        await Assert.That(host.Requests[1]).Contains("paid");
+        await Assert.That(agent.GetService<FreeHandChatClient>()!.Usage.CachedInput).IsGreaterThan(0);
         await Assert.That(string.Join(" ", host.Requests)).DoesNotContain("internal-tenant-reference");
         await Assert.That(traces.Any(a => a.GetTagItem("gen_ai.operation.name") is "invoke_agent" &&
             a.GetTagItem("gen_ai.agent.id") as string == agent.Id)).IsTrue();
         await Assert.That(traces.SelectMany(t => t.Tags).Any(t => t.Value?.Contains("internal-tenant-reference") == true)).IsFalse();
     }
+
     [Test]
     public async Task TodoLoopContinuesUntilTheOutstandingItemHasEvidenceAsync()
     {
@@ -91,7 +97,7 @@ public sealed class AgentTests
             .Responds("confirmed"));
         using var model = host.OpenAI();
         var skill = new AgentInlineSkill(new AgentSkillFrontmatter("delivery", "Inspect delivery status", null),
-            "Use the delivery ledger.", System.Text.Json.JsonSerializerOptions.Web);
+            "Use the delivery ledger.", JsonSerializerOptions.Web);
         skill.AddResource("status.md", "Delivery code 7741", "status.md");
         var options = Harness();
         options.DisableAgentSkillsProvider = false;
@@ -113,43 +119,36 @@ public sealed class AgentTests
     {
         await using var host = await ModelHost.StartAsync(s => s
             .Fails(400, "context_length_exceeded", "maximum context length exceeded")
-            .Responds("Objective: verify delivery").Responds("confirmed"));
+            .Responds("Objective: verify delivery").Responds("confirmed").Responds("second"));
         using var model = host.OpenAI();
-        var archive = new SessionArchive();
-        var agent = model.AsFreeHandAgent(Harness(), ModelHost.Settings() with { Archive = archive });
+        var files = new InMemoryAgentFileStore();
+        var options = Harness();
+        options.FileAccessStore = files;
+        var agent = model.AsFreeHandAgent(options, ModelHost.Settings());
+        var session = await agent.CreateSessionAsync();
         ChatMessage[] history = [new(ChatRole.User, "track old ticket"), new(ChatRole.Assistant, "looked it up"),
             new(ChatRole.User, "confirm the new address")];
-        var result = await agent.RunAsync(history, await agent.CreateSessionAsync());
+        var result = await agent.RunAsync(history, session);
         await Assert.That(result.Text).Contains("confirmed");
         await Assert.That(host.Requests.Count).IsEqualTo(3);
-        await Assert.That(archive.Contexts.Single().Value.First(m => m.Role == ChatRole.User).Text).IsEqualTo("track old ticket");
+        var saved = (await files.ListChildrenAsync("freehand/contexts")).Single();
+        var archived = await files.ReadAsync($"freehand/contexts/{saved.Name}");
+        await Assert.That(archived).Contains("track old ticket");
+        await Assert.That(archived).DoesNotContain("confirm the new address");
         await Assert.That(host.Requests[1]).Contains("## Constraints");
         await Assert.That(host.Requests[1]).DoesNotContain("confirm the new address");
         await Assert.That(host.Requests[2]).Contains("Objective: verify delivery");
+        await Assert.That(host.Requests[2]).Contains($"freehand/contexts/{saved.Name}");
         await Assert.That(host.Requests[2]).Contains("confirm the new address");
         await Assert.That(host.Requests[2]).DoesNotContain("track old ticket");
-    }
 
-    [Test]
-    public async Task DiscoveryCannotBypassAnApprovalRequiredFunctionAsync()
-    {
-        await using var host = await ModelHost.StartAsync(s => s
-            .CallsTool("tool_search", """{"query":"publish"}""", "call_search")
-            .CallsTool("publish", "{}", "call_write").Responds("done"));
-        using var model = host.OpenAI();
-        var effects = 0;
-        var write = new ApprovalRequiredAIFunction(AIFunctionFactory.Create(() => ++effects, "publish"));
-        var options = Harness();
-        options.DisableToolAutoApproval = true;
-        var agent = model.AsFreeHandAgent(options, ModelHost.Settings(), discovery: new ToolDiscovery([write]));
-        var session = await agent.CreateSessionAsync();
-        var pending = await agent.RunAsync("publish the document", session);
-        var approval = pending.Messages.SelectMany(m => m.Contents).OfType<ToolApprovalRequestContent>().Single();
-        await Assert.That(effects).IsEqualTo(0);
-        await Assert.That(host.Requests.Count).IsEqualTo(2);
-        var result = await agent.RunAsync(new ChatMessage(ChatRole.User, [approval.CreateResponse(true)]), session);
-        await Assert.That(result.Text).Contains("done");
-        await Assert.That(effects).IsEqualTo(1);
+        // The next run builds a new client. The session keeps the summary in its compaction state.
+        var next = model.AsFreeHandAgent(options, ModelHost.Settings());
+        await Assert.That((await next.RunAsync("and the parcel?", session)).Text).Contains("second");
+        await Assert.That(host.Requests.Count).IsEqualTo(4);
+        await Assert.That(host.Requests[3]).Contains("Objective: verify delivery");
+        await Assert.That(host.Requests[3]).Contains("and the parcel?");
+        await Assert.That(host.Requests[3]).DoesNotContain("track old ticket");
     }
 
     [Test]
@@ -170,7 +169,6 @@ public sealed class AgentTests
         await Assert.That(host.Requests.Last()).Contains("paid");
         await Assert.That(host.Requests.First()).Contains("defer_loading");
         await Assert.That(host.Requests.First()).Contains("tool_search");
-        await Assert.That(host.Requests.First()).DoesNotContain("Matching tools become callable");
     }
 
     [Test]
@@ -187,7 +185,7 @@ public sealed class AgentTests
         var result = await agent.RunAsync("Verify order 927.", await agent.CreateSessionAsync());
         await Assert.That(result.Text).Contains("checked");
 
-        using var request = System.Text.Json.JsonDocument.Parse(host.Requests.Single());
+        using var request = JsonDocument.Parse(host.Requests.Single());
         var messages = request.RootElement.GetProperty("messages").EnumerateArray().ToArray();
         var prefix = string.Join("\n", messages.TakeWhile(m =>
             m.GetProperty("role").GetString() is "system" or "developer").Select(m => m.GetProperty("content").ToString()));
@@ -233,12 +231,12 @@ public sealed class AgentTests
         await using var host = await ModelHost.StartAsync(s => s.Responds("one").Responds("two"));
         using var model = host.OpenAI();
         var settings = Harness();
-        var first = model.AsFreeHandAgent(settings, ModelHost.Settings() with { Archive = new SessionArchive() });
+        var first = model.AsFreeHandAgent(settings, ModelHost.Settings() with { AllowContextEditing = true });
         await first.RunAsync("first", await first.CreateSessionAsync());
         var second = model.AsFreeHandAgent(settings, ModelHost.Settings() with { SessionScope = "other" });
         await second.RunAsync("second", await second.CreateSessionAsync());
-        await Assert.That(host.Requests[0]).Contains("read_run_output");
-        await Assert.That(host.Requests[1]).DoesNotContain("read_run_output");
+        await Assert.That(host.Requests[0]).Contains("context_shorten");
+        await Assert.That(host.Requests[1]).DoesNotContain("context_shorten");
         await Assert.That(settings.ChatOptions!.Tools).IsNull();
     }
 
@@ -253,7 +251,7 @@ public sealed class AgentTests
         var settings = Harness();
         int effects = 0;
         settings.ChatOptions!.Tools = [AIFunctionFactory.Create(() => $"sent-{++effects}", "send_receipt")];
-        var agent = model.AsFreeHandAgent(settings, ModelHost.Settings() with { Archive = new SessionArchive() });
+        var agent = model.AsFreeHandAgent(settings, ModelHost.Settings());
         ChatMessage[] history = [new(ChatRole.User, "old order"), new(ChatRole.Assistant, "completed"),
             new(ChatRole.User, "send a receipt")];
         var answer = await agent.RunAsync(history, await agent.CreateSessionAsync());
@@ -266,7 +264,7 @@ public sealed class AgentTests
         await Assert.That(replay).DoesNotContain("old order");
     }
 
-    private static HarnessAgentOptions Harness() => new()
+    internal static HarnessAgentOptions Harness() => new()
     {
         DisableFileMemory = true,
         DisableWebSearch = true,

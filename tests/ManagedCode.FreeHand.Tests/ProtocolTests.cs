@@ -120,6 +120,19 @@ public sealed class ProtocolTests
     }
 
     [Test]
+    public async Task RejectedEffortFailsWithoutRemovingReasoningAsync()
+    {
+        await using var host = await ModelHost.StartAsync(s => s
+            .Fails(400, "invalid_request_error", "Unsupported value: 'reasoning_effort' does not support 'minimal' with this model.")
+            .Responds("unexpected"));
+        using var client = new FreeHandChatClient(host.OpenAI(), ModelHost.Settings());
+        var earlier = new ChatMessage(ChatRole.Assistant, [new TextReasoningContent("trace"), new TextContent("decision")]);
+        await Assert.That(async () => await client.GetResponseAsync([earlier, new ChatMessage(ChatRole.User, "continue")]))
+            .Throws<System.ClientModel.ClientResultException>();
+        await Assert.That(host.Requests.Count).IsEqualTo(1);
+    }
+
+    [Test]
     public async Task RejectsInvalidCredentialsWithoutAnyRetryAsync()
     {
         await using var host = await ModelHost.StartAsync(s => s.Fails(401, "unauthorized", "invalid image token"));

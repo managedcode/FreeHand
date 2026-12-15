@@ -27,15 +27,13 @@ public static class FreeHandAgent
     }
 
     /// <summary>Configure a fresh, run-scoped HarnessAgentOptions. MAF owns sessions, skills, approval,
-    /// injection, tool invocation, loop evaluation and telemetry. Supply an explicit skills source on servers.</summary>
+    /// injection, tool invocation, file access, compaction, loop evaluation and telemetry.</summary>
     public static AIAgent AsFreeHandAgent(this IChatClient model, HarnessAgentOptions options, FreeHandOptions run,
-        ILoggerFactory? loggerFactory = null, bool enableTools = true, ToolDiscovery? discovery = null)
+        ILoggerFactory? loggerFactory = null, bool enableTools = true)
     {
         ArgumentNullException.ThrowIfNull(model);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(run);
-        if (!enableTools && discovery is not null)
-            throw new ArgumentException("Discovery requires tools.", nameof(discovery));
 
         // The host may select its own proactive strategy. Never summarize the same request twice.
         var proactive = options.DisableCompaction is not true && (options.CompactionStrategy is not null ||
@@ -43,11 +41,11 @@ public static class FreeHandAgent
         run = run with
         {
             ContextWindow = run.ContextWindow ?? options.MaxContextWindowTokens,
-            RecoverOverflow = run.RecoverOverflow && !proactive
+            RecoverOverflow = run.RecoverOverflow && !proactive,
+            // The harness file access tools read this store, so saved outputs stay readable without extra wiring.
+            Files = run.Files ?? options.FileAccessStore
         };
-        if (discovery is not null && options.ChatOptions?.Tools?.OfType<HostedToolSearchTool>().Any() is true)
-            throw new ArgumentException("Choose native hosted search or local discovery, never both.", nameof(discovery));
-        var client = model.AsBuilder().UseFreeHand(run, discovery).Build();
+        var client = model.AsBuilder().UseFreeHand(run).Build();
         // HarnessAgent copies its settings at construction. Keep run-bound functions out of the host template.
         var original = (options.ChatOptions, options.HarnessInstructions, options.OpenTelemetrySourceName);
         try

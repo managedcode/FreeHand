@@ -11,14 +11,6 @@ public sealed record RunUsage(int Requests, long Input, long CachedInput, long O
 
 public sealed record RunEvent(RunEventKind Kind, RunUsage Usage, string? Code = null);
 
-/// <summary>Implement using the caller's authorized storage. References must be opaque and scoped to this run.</summary>
-public interface IRunArchive
-{
-    ValueTask<string> SaveContextAsync(IReadOnlyList<ChatMessage> messages, CancellationToken cancellationToken);
-    ValueTask<string> SaveOutputAsync(string callId, string text, CancellationToken cancellationToken);
-    ValueTask<string> ReadAsync(string reference, int offset, int count, CancellationToken cancellationToken);
-}
-
 public interface IRequestPolicy
 {
     void Prepare(ChatOptions options, IList<ChatMessage> messages, string cacheKey);
@@ -35,11 +27,15 @@ public sealed record FreeHandOptions
     public Func<decimal>? ReadCostUsd { get; init; }
     public TimeProvider Clock { get; init; } = TimeProvider.System;
     public IRequestPolicy? Provider { get; init; }
-    public IRunArchive? Archive { get; init; }
+#pragma warning disable MAAI001 // AgentFileStore is an experimental Agent Framework abstraction.
+    /// <summary>The caller's authorized store for complete tool outputs and for the conversation that recovery replaces
+    /// with a summary. The model reads these files with the Agent Framework file access tools over the same store.</summary>
+    public AgentFileStore? Files { get; init; }
+#pragma warning restore MAAI001
     public int OutputCharacters { get; init; } = 40_000;
+    /// <summary>Summarize once and retry after the provider rejects the context as too long. Recovery runs inside an
+    /// Agent Framework session, whose compaction state keeps the summary for later requests.</summary>
     public bool RecoverOverflow { get; init; } = true;
-    /// <summary>For standalone MEAI callers that reconstruct clients. MAF supplies its own AgentSession.StateBag.</summary>
-    public AgentSessionStateBag? SessionState { get; init; }
     public Func<RunEvent, CancellationToken, ValueTask>? ObserveAsync { get; init; }
     public bool AllowContextEditing { get; init; }
     public int MaxRequests { get; init; } = 64;

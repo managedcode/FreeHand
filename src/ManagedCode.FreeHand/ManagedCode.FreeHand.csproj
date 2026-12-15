@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <Description>Run-scoped context, usage, recovery and tool discovery for Microsoft.Extensions.AI.</Description>
+    <Description>Run-scoped context, usage, recovery and saved outputs for Microsoft.Extensions.AI.</Description>
     <IsPackable>true</IsPackable>
   </PropertyGroup>
   <ItemGroup>

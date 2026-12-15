@@ -11,6 +11,8 @@ public sealed record WorkerResult(string Id, string Status, int? ExitCode = null
 /// timeouts and output belong to the host's shell executor.</summary>
 public sealed class WorkerCommands : IAsyncDisposable
 {
+    private const string Running = "running";
+    private const string Started = "started";
     private readonly Dictionary<string, Func<string, TimeSpan, CancellationToken, Task<WorkerResult>>> _commands;
     private readonly ConcurrentDictionary<string, Task<WorkerResult>> _jobs = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _stop;
@@ -30,8 +32,9 @@ public sealed class WorkerCommands : IAsyncDisposable
         _stop = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
         Shell = AIFunctionFactory.Create(ExecuteAsync, "shell",
             $"Run a configured command by name. Set timeoutSeconds (max {Math.Floor(maximum.TotalSeconds)}) and background. " +
-            "Pass a returned job id as command to check progress without starting a second process. " +
-            "Available commands: " + string.Join(", ", _commands.Keys.Order(StringComparer.Ordinal)));
+            "Pass a returned job id as command to check progress without starting a second process: it waits up to " +
+            "timeoutSeconds unless background is true. Available commands: " +
+            string.Join(", ", _commands.Keys.Order(StringComparer.Ordinal)));
     }
 
     private async Task<WorkerResult> ExecuteAsync(string command, int timeoutSeconds, bool background,
@@ -39,24 +42,39 @@ public sealed class WorkerCommands : IAsyncDisposable
     {
         _stop.Token.ThrowIfCancellationRequested();
         cancellationToken.ThrowIfCancellationRequested();
-        if (_jobs.TryGetValue(command, out var job))
-            return job.IsCompleted || !background ? await job.WaitAsync(cancellationToken) : new(command, "running");
-        if (!_commands.TryGetValue(command, out var execute))
-            throw new UnauthorizedAccessException("Unknown local command.");
         if (timeoutSeconds <= 0 || timeoutSeconds > _maximum.TotalSeconds)
             throw new ArgumentOutOfRangeException(nameof(timeoutSeconds), $"Maximum duration is {_maximum.TotalSeconds} seconds.");
+        var wait = TimeSpan.FromSeconds(timeoutSeconds);
+        if (_jobs.TryGetValue(command, out var job))
+        {
+            if (job.IsCompleted) return await job;
+            if (background) return new(command, Running);
+            try
+            {
+                return await job.WaitAsync(wait, cancellationToken);
+            }
+            catch (TimeoutException)
+            {
+                // The job keeps running. The model can check it again later.
+                return new(command, Running);
+            }
+        }
+        if (!_commands.TryGetValue(command, out var execute))
+            throw new UnauthorizedAccessException("Unknown local command.");
         var id = Guid.NewGuid().ToString("N");
         using var linked = background ? null : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stop.Token);
-        var task = execute(id, TimeSpan.FromSeconds(timeoutSeconds), linked?.Token ?? _stop.Token);
+        var task = execute(id, wait, linked?.Token ?? _stop.Token);
         _jobs[id] = task;
-        return background ? new(id, "started") : await task;
+        return background ? new(id, Started) : await task;
     }
 
+    /// <summary>Cancel every job and wait for them to stop, at most for the configured maximum duration. A job failure
+    /// reaches the model when it checks the job, so disposal does not rethrow it.</summary>
     public async ValueTask DisposeAsync()
     {
         await _stop.CancelAsync();
-        try { await Task.WhenAll(_jobs.Values); }
-        catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
-        finally { _stop.Dispose(); }
+        Task jobs = Task.WhenAll(_jobs.Values);
+        await jobs.WaitAsync(_maximum).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        _stop.Dispose();
     }
 }

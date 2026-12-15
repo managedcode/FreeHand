@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <Description>Microsoft Agent Framework HarnessAgent extensions for FreeHand recovery, tool discovery and run budgets.</Description>
+    <Description>Microsoft Agent Framework HarnessAgent extensions for FreeHand recovery, saved outputs and run budgets.</Description>
     <IsPackable>true</IsPackable>
   </PropertyGroup>
   <ItemGroup>

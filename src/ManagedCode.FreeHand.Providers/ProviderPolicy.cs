@@ -77,6 +77,8 @@ public sealed class ProviderPolicy(ProviderProtocol protocol) : IRequestPolicy
         bool Has(string value) => error.Message.Contains(value, StringComparison.OrdinalIgnoreCase);
         if (Has("context_length_exceeded") || Has("maximum context length") || Has("prompt is too long") ||
             Has("context window") || Has("too many input tokens")) return RequestFailure.ContextOverflow;
+        // A rejected effort setting is a configuration error. Removing earlier content cannot repair it.
+        if (Has("effort")) return RequestFailure.Other;
         if (Has("image") || Has("vision")) return RequestFailure.RejectedImage;
         if (Has("reasoning") || Has("thinking block") || Has("thinking.signature")) return RequestFailure.RejectedReasoning;
         if (Has("invalid context") || Has("invalid message") || Has("invalid role")) return RequestFailure.InvalidContext;

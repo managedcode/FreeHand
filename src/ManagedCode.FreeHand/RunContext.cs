@@ -7,38 +7,31 @@ using Microsoft.Extensions.AI;
 
 namespace ManagedCode.FreeHand;
 
+#pragma warning disable MAAI001 // FileAccessProvider and AgentFileStore are experimental Agent Framework APIs.
 internal sealed class RunContext(FreeHandOptions options, RunMeter meter, string cacheKey)
 {
-    private readonly Dictionary<string, string> _outputLinks = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _links = new(StringComparer.Ordinal);
+    internal const string Folder = "freehand";
+    private readonly Dictionary<string, string> _saved = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _pending = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, string> _accepted = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _editable = new(StringComparer.Ordinal);
-    private sealed record Summary(string[] Prefix, ChatMessage Message);
-    private readonly string _summaryKey = $"ManagedCode.FreeHand.Summary.{cacheKey}";
-    private readonly AgentSessionStateBag _localState = options.SessionState ?? new();
-    private AgentSessionStateBag State => AIAgent.CurrentRunContext?.Session?.StateBag ?? _localState;
-    internal AIFunction? Reader { get; private set; }
+    private readonly string _editsKey = $"ManagedCode.FreeHand.Edits.{cacheKey}";
+    private Dictionary<string, string>? _accepted;
     private bool _imagesRemoved, _reasoningRemoved;
+
+    private static AgentSessionStateBag? State => AIAgent.CurrentRunContext?.Session?.StateBag;
+
+    // Edits accepted in earlier runs of this session, or in this client when no session is active.
+    private Dictionary<string, string> Accepted => _accepted ??=
+        State?.TryGetValue(_editsKey, out Dictionary<string, string>? saved, FreeHandJsonContext.Default.Options) == true &&
+        saved is not null ? new(saved, StringComparer.Ordinal) : new(StringComparer.Ordinal);
 
     internal IEnumerable<AITool> Tools()
     {
-        if (options.Archive is not null)
-            yield return Reader = AIFunctionFactory.Create(ReadOutputAsync, "read_run_output",
-                "Read a range of an archived tool output by its reference, character offset and count.");
         if (!options.AllowContextEditing) yield break;
         yield return AIFunctionFactory.Create(ListEditable, "context_list",
             "List older assistant notes available to shorten in the working context.");
         yield return AIFunctionFactory.Create(Shorten, "context_shorten",
             "Shorten an older assistant note by id. An empty replacement removes the note from working context.");
-    }
-
-    private async Task<string> ReadOutputAsync(string reference, int offset, int count, CancellationToken token)
-    {
-        if (!_links.Contains(reference)) throw new UnauthorizedAccessException("Unknown run output.");
-        ArgumentOutOfRangeException.ThrowIfNegative(offset);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(count);
-        return await options.Archive!.ReadAsync(reference, offset, Math.Min(count, options.OutputCharacters / 2), token);
     }
 
     private string[] ListEditable() => _editable.Select(p => $"{p.Key} {p.Value.Length} {p.Value[..Math.Min(120, p.Value.Length)]}").ToArray();
@@ -56,34 +49,30 @@ internal sealed class RunContext(FreeHandOptions options, RunMeter meter, string
 
     internal void Commit()
     {
-        foreach (var edit in _pending) _accepted[edit.Key] = edit.Value;
+        if (_pending.IsEmpty) return;
+        foreach (var edit in _pending) Accepted[edit.Key] = edit.Value;
         _pending.Clear();
+        State?.SetValue(_editsKey, new Dictionary<string, string>(Accepted, StringComparer.Ordinal),
+            FreeHandJsonContext.Default.Options);
     }
 
-    internal async ValueTask<List<ChatMessage>> PrepareAsync(List<ChatMessage> original, bool canRead, CancellationToken token)
+    internal async ValueTask<List<ChatMessage>> PrepareAsync(IReadOnlyList<ChatMessage> history, bool canSave,
+        CancellationToken token)
     {
-        var messages = new List<ChatMessage>(original.Count);
+        var messages = new List<ChatMessage>(history.Count);
         _editable.Clear();
-        if (State.TryGetValue<Summary>(_summaryKey, out var saved) && saved is not null &&
-            original.Where(m => m.Role != ChatRole.System).Take(saved.Prefix.Length).Select(Key).SequenceEqual(saved.Prefix))
+        var notes = options.AllowContextEditing ? new Dictionary<string, int>(StringComparer.Ordinal) : null;
+        for (int i = 0; i < history.Count; i++)
         {
-            var skipped = 0;
-            var current = new List<ChatMessage>(original.Count);
-            foreach (var item in original)
-            {
-                if (item.Role == ChatRole.System || skipped >= saved.Prefix.Length) current.Add(item);
-                else if (++skipped == saved.Prefix.Length) current.Add(saved.Message);
-            }
-            original = current;
-        }
-        for (int i = 0; i < original.Count; i++)
-        {
-            var message = original[i];
-            if (options.AllowContextEditing && i < original.Count - 1 &&
+            var message = history[i];
+            if (notes is not null && i < history.Count - 1 &&
                 message.Role == ChatRole.Assistant && message.Contents is [TextContent text])
             {
-                string key = $"{i}-{Key(message)[..12]}";
-                if (!_pending.TryGetValue(key, out var replacement)) _accepted.TryGetValue(key, out replacement);
+                // The id depends only on the note and its repeat count, so it stays valid across runs and compaction.
+                var digest = Digest(text.Text)[..12];
+                var occurrence = notes[digest] = notes.GetValueOrDefault(digest) + 1;
+                var key = $"{digest}-{occurrence}";
+                if (!_pending.TryGetValue(key, out var replacement)) Accepted.TryGetValue(key, out replacement);
                 if (replacement is "") continue;
                 _editable[key] = replacement ?? text.Text;
                 if (replacement != null) message = new(ChatRole.Assistant, replacement);
@@ -97,7 +86,7 @@ internal sealed class RunContext(FreeHandOptions options, RunMeter meter, string
                 AIContent? replacement = content;
                 if ((_imagesRemoved && IsImage(content)) || (_reasoningRemoved && content is TextReasoningContent))
                     replacement = null;
-                else if (canRead && content is FunctionResultContent result)
+                else if (canSave && content is FunctionResultContent result)
                     replacement = await BoundAsync(result, token);
                 if (contents is null && !ReferenceEquals(content, replacement))
                     contents = [.. message.Contents.Take(index)];
@@ -137,8 +126,11 @@ internal sealed class RunContext(FreeHandOptions options, RunMeter meter, string
             if (messages[i].Role != ChatRole.Assistant) continue;
             HashSet<string>? missing = null;
             foreach (var item in messages[i].Contents)
-                if (item is FunctionCallContent call) (missing ??= new(StringComparer.Ordinal)).Add(call.CallId);
+                if (item is FunctionCallContent { InformationalOnly: false } call)
+                    (missing ??= new(StringComparer.Ordinal)).Add(call.CallId);
             if (missing is null) continue;
+            // A provider that runs a call itself returns the result in the same message.
+            foreach (var result in messages[i].Contents.OfType<FunctionResultContent>()) missing.Remove(result.CallId);
             while (i + 1 < messages.Count && messages[i + 1].Role == ChatRole.Tool)
                 foreach (var result in messages[++i].Contents.OfType<FunctionResultContent>()) missing.Remove(result.CallId);
             if (missing.Count > 0)
@@ -149,7 +141,6 @@ internal sealed class RunContext(FreeHandOptions options, RunMeter meter, string
 
     private async ValueTask<FunctionResultContent> BoundAsync(FunctionResultContent result, CancellationToken token)
     {
-        if (options.Archive is null) return result;
         string? text = result.Result switch
         {
             string s => s,
@@ -159,34 +150,26 @@ internal sealed class RunContext(FreeHandOptions options, RunMeter meter, string
             _ => null
         };
         if (text is null || text.Length <= options.OutputCharacters) return result;
-        var id = result.CallId + Digest(text);
-        if (!_outputLinks.TryGetValue(id, out var link))
+        var digest = Digest(result.CallId + "\n" + text);
+        if (!_saved.TryGetValue(digest, out var path))
         {
-            link = await options.Archive.SaveOutputAsync(result.CallId, text, token);
-            ArgumentException.ThrowIfNullOrWhiteSpace(link);
-            _outputLinks[id] = link;
-            _links.Add(link);
-            await meter.NotifyAsync(RunEventKind.Archived, token, "output");
+            path = $"{Folder}/outputs/{digest[..32]}.txt";
+            if (!await options.Files!.FileExistsAsync(path, token))
+            {
+                await options.Files.WriteAsync(path, text, token);
+                await meter.NotifyAsync(RunEventKind.Archived, token, "output");
+            }
+            _saved[digest] = path;
         }
-        string marker = $"\n[Full output {text.Length} chars. read_run_output reference {link}]\n";
+        string marker = $"\n[Full output {text.Length} characters saved to {path}. " +
+            $"Read the lines you need with {FileAccessProvider.ReadLinesToolName}.]\n";
         int keep = (options.OutputCharacters - marker.Length) / 2;
-        if (keep < 1) throw new InvalidOperationException("Archive reference exceeds output limit.");
+        if (keep < 1) throw new InvalidOperationException("The saved output reference exceeds the output limit.");
         int head = char.IsHighSurrogate(text[keep - 1]) ? keep - 1 : keep;
         int tail = char.IsLowSurrogate(text[^keep]) ? keep - 1 : keep;
         return new(result.CallId, string.Concat(text.AsSpan(..head), marker, text.AsSpan(^tail..))) { Exception = result.Exception };
     }
 
-    internal void Compact(List<ChatMessage> original, ChatMessage[] reduced)
-    {
-        // Persist only the replaced prefix's fingerprints and native summary. Preserve fresh context providers.
-        var included = reduced.Where(m => m.Role != ChatRole.System).ToArray();
-        var prefix = original.Where(m => m.Role != ChatRole.System).SkipLast(included.Length - 1).Select(Key).ToArray();
-        if (prefix.Length == 0) throw new FreeHandLimitException(RunLimit.Context);
-        State.SetValue(_summaryKey, new Summary(prefix, included[0]));
-    }
-
-    private static string Key(ChatMessage message) =>
-        Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(message, AIJsonUtilities.DefaultOptions)));
-
-    private static string Digest(string value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+    internal static string Digest(string value) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
 }
+#pragma warning restore MAAI001
