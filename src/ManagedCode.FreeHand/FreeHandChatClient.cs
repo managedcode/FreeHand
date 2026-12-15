@@ -51,9 +51,11 @@ public sealed class FreeHandChatClient : DelegatingChatClient
         ChatOptions? options, bool stream, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         using var timeout = Deadline();
-        using var linked = timeout is not null && cancellationToken.CanBeCanceled
-            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token) : null;
-        var token = linked?.Token ?? timeout?.Token ?? cancellationToken;
+        var budget = _options.CostLimitReached;
+        using var linked = budget.CanBeCanceled || timeout is not null
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, budget, timeout?.Token ?? default) : null;
+        var token = linked?.Token ?? cancellationToken;
+        string? failureCode = null;
         var completed = false;
         try
         {
@@ -62,11 +64,20 @@ public sealed class FreeHandChatClient : DelegatingChatClient
             {
                 try
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    _meter.CheckCost();
                     if (!await updates.MoveNextAsync()) break;
                 }
-                catch (OperationCanceledException) when (timeout?.IsCancellationRequested == true && !cancellationToken.IsCancellationRequested)
+                catch (FreeHandLimitException ex) when (ex.Limit == RunLimit.Cost)
                 {
-                    throw new FreeHandLimitException(RunLimit.Time);
+                    failureCode = "cost";
+                    throw;
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested &&
+                    (budget.IsCancellationRequested || timeout?.IsCancellationRequested == true))
+                {
+                    failureCode = budget.IsCancellationRequested ? "cost" : "time";
+                    throw new FreeHandLimitException(budget.IsCancellationRequested ? RunLimit.Cost : RunLimit.Time);
                 }
                 yield return updates.Current;
             }
@@ -76,7 +87,7 @@ public sealed class FreeHandChatClient : DelegatingChatClient
         {
             var status = completed ? RunEventKind.Completed :
                 cancellationToken.IsCancellationRequested ? RunEventKind.Cancelled : RunEventKind.Failed;
-            await _meter.NotifyAsync(status, CancellationToken.None, timeout?.IsCancellationRequested == true ? "time" : null);
+            await _meter.NotifyAsync(status, CancellationToken.None, failureCode);
         }
     }
 
@@ -154,6 +165,8 @@ public sealed class FreeHandChatClient : DelegatingChatClient
                         break;
                     }
 
+                    // A tool call or partial reply must not cross a budget boundary while streaming.
+                    _meter.CheckCost();
                     finish = update.FinishReason ?? finish;
                     foreach (var item in update.Contents)
                     {
@@ -199,6 +212,7 @@ public sealed class FreeHandChatClient : DelegatingChatClient
             if (failure != RequestFailure.Other)
             {
                 if (callUsage is not null) _meter.Record(callUsage);
+                _meter.CheckCost();
                 await _meter.NotifyAsync(RunEventKind.Retrying, token, failure.ToString());
                 continue;
             }

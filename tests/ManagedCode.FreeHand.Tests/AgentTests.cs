@@ -172,6 +172,45 @@ public sealed class AgentTests
     }
 
     [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task ExhaustedModelCallCannotExecuteTheRequestedToolAsync(bool stream)
+    {
+        await using var host = await ModelHost.StartAsync(s => s
+            .CallsTool("send_message", "{}", "call_send").Responds("unexpected"));
+        using var model = host.OpenAI();
+        var sends = 0;
+        decimal spent = 0;
+        var options = Harness();
+        options.ChatOptions!.Tools = [AIFunctionFactory.Create(() => ++sends, "send_message")];
+        var agent = model.AsFreeHandAgent(options, ModelHost.Settings() with
+        {
+            CostLimitUsd = .02m,
+            ReadCostUsd = () => spent,
+            ObserveAsync = (item, _) =>
+            {
+                if (item.Kind == RunEventKind.Usage) spent = .02m;
+                return ValueTask.CompletedTask;
+            }
+        });
+        var session = await agent.CreateSessionAsync();
+        var failed = await Assert.That(async () =>
+        {
+            if (stream)
+            {
+                await foreach (var _ in agent.RunStreamingAsync("send", session)) { }
+            }
+            else
+            {
+                await agent.RunAsync("send", session);
+            }
+        }).Throws<FreeHandLimitException>();
+        await Assert.That(failed?.Limit).IsEqualTo(RunLimit.Cost);
+        await Assert.That(sends).IsEqualTo(0);
+        await Assert.That(host.Requests.Count).IsEqualTo(1);
+    }
+
+    [Test]
     public async Task SilentCompletionEndsOneTurnAndKeepsTheSessionUsableAsync()
     {
         const string silentTool = "finish_silently";

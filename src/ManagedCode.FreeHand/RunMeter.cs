@@ -12,16 +12,28 @@ internal sealed class RunMeter(FreeHandOptions options)
     private readonly UsageDetails _usage = new();
     private long _last, _total;
     private int _requests;
+    private bool _costExhausted;
 
     internal RunUsage Usage => new(_requests, _usage.InputTokenCount ?? 0, _usage.CachedInputTokenCount ?? 0,
         _usage.OutputTokenCount ?? 0, _total, _last,
         options.ReadCostUsd?.Invoke(), options.Clock.GetElapsedTime(_start));
 
+    internal void CheckCost()
+    {
+        if (!_costExhausted && !options.CostLimitReached.IsCancellationRequested)
+        {
+            if (options.CostLimitUsd is not { } limit) return;
+            if (options.ReadCostUsd?.Invoke() is { } spent && spent >= 0 && spent < limit) return;
+        }
+        _costExhausted = true;
+        throw new FreeHandLimitException(RunLimit.Cost);
+    }
+
     internal void Begin()
     {
+        CheckCost();
         if (_requests >= options.MaxRequests) throw new FreeHandLimitException(RunLimit.Requests);
         if (options.TimeLimit is { } time && Usage.Elapsed >= time) throw new FreeHandLimitException(RunLimit.Time);
-        if (options.CostLimitUsd is { } cost && Usage.CostUsd >= cost) throw new FreeHandLimitException(RunLimit.Cost);
         _requests++;
     }
 
@@ -33,11 +45,12 @@ internal sealed class RunMeter(FreeHandOptions options)
         _total += usage.TotalTokenCount ?? _last;
     }
 
-    internal ValueTask NotifyAsync(RunEventKind kind, CancellationToken token, string? code = null)
+    internal async ValueTask NotifyAsync(RunEventKind kind, CancellationToken token, string? code = null)
     {
         if (kind == RunEventKind.Retrying)
             Retries.Add(1, new KeyValuePair<string, object?>("reason", code));
-        return options.ObserveAsync?.Invoke(new(kind, Usage, code), token) ?? ValueTask.CompletedTask;
+        if (options.ObserveAsync is { } observe) await observe(new(kind, Usage, code), token);
+        if (kind is RunEventKind.Calling or RunEventKind.Usage) CheckCost();
     }
 
     internal string Status()

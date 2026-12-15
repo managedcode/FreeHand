@@ -108,8 +108,10 @@ FreeHand never changes the tools a request carries.
   Use `AgentSession.StateBag` for conversation state. Steering is appended as user input.
 - Set `Provider` at the SDK boundary. Anthropic uses its native content cache extension and preserves SDK defaults.
   Cache hits depend on the provider and the matching prefix. Usage uses provider counts, including retries.
-- Use `ReadCostUsd` for the host's priced cumulative usage. The client stops before the next request.
-  The billing host must reserve the current request before sending it to guarantee a hard spending cap.
+- Set `CostLimitUsd` and supply cumulative charges through `ReadCostUsd`. The client stops the run at or above
+  the limit, including during streaming and before tool execution or recovery. Missing or negative spend blocks a priced run.
+  Pass the billing host's `CostLimitReached` cancellation token to interrupt a stalled request without waiting for another update.
+  The host must reserve each request before sending it to bound charges and pause the conversation on `RunLimit.Cost`.
 - Set the actual model context window. After the provider rejects a context as too long, FreeHand summarizes once
   with the native MAF `SummarizationCompactionStrategy` through a MAF `CompactionProvider`, which keeps the compacted
   history in the session state for every later request and run. Recovery needs an Agent Framework session. Without one,

@@ -104,6 +104,104 @@ public sealed class ProtocolTests
     }
 
     [Test]
+    [Arguments(false, 20)]
+    [Arguments(false, 21)]
+    [Arguments(true, 20)]
+    [Arguments(true, 21)]
+    public async Task PaidReplyStopsAtOrAboveBudgetWithoutWaitingForAnotherMessageAsync(bool stream, int cents)
+    {
+        await using var host = await ModelHost.StartAsync(s => s.Responds("first").Responds("must not escape").Responds("extra"));
+        var events = new List<RunEvent>();
+        decimal spent = 0;
+        using var client = new FreeHandChatClient(host.OpenAI(), ModelHost.Settings() with
+        {
+            CostLimitUsd = .20m,
+            ReadCostUsd = () => spent,
+            ObserveAsync = (item, _) =>
+            {
+                events.Add(item);
+                if (item.Kind == RunEventKind.Usage) spent = host.Requests.Count == 1 ? .19m : cents / 100m;
+                return ValueTask.CompletedTask;
+            }
+        });
+
+        await Assert.That((await SendAsync(client, new(), stream)).Text).IsEqualTo("first");
+        var failure = await Assert.That(async () => await SendAsync(client, new(), stream)).Throws<FreeHandLimitException>();
+        await Assert.That(failure?.Limit).IsEqualTo(RunLimit.Cost);
+        await Assert.That(events.Last().Kind).IsEqualTo(RunEventKind.Failed);
+        await Assert.That(events.Last().Code).IsEqualTo("cost");
+        await Assert.That(events.Last().Usage.CostUsd).IsEqualTo(cents / 100m);
+        await Assert.That(events.Count(item => item.Kind == RunEventKind.Completed)).IsEqualTo(1);
+        await Assert.That(events.Any(item => item.Kind == RunEventKind.Retrying)).IsFalse();
+
+        // A stale lower reading must not resume a paused run.
+        spent = 0;
+        await Assert.That(async () => await SendAsync(client, new(), stream)).Throws<FreeHandLimitException>();
+        await Assert.That(host.Requests.Count).IsEqualTo(2);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task BillingSignalCancelsStalledHttpRequestBeforeAnyResponseAsync(bool stream)
+    {
+        using var budget = new CancellationTokenSource();
+        await using var host = await ModelHost.StartAsync(s => s.Responds("too late").DelaysBy(9000),
+            requestStarted: budget.Cancel);
+        using var client = new FreeHandChatClient(host.OpenAI(), ModelHost.Settings() with
+        {
+            CostLimitUsd = .01m,
+            ReadCostUsd = () => budget.IsCancellationRequested ? .01m : 0m,
+            CostLimitReached = budget.Token
+        });
+        var failure = await Assert.That(async () =>
+            await SendAsync(client, new(), stream).WaitAsync(TimeSpan.FromSeconds(3))).Throws<FreeHandLimitException>();
+        await Assert.That(failure?.Limit).IsEqualTo(RunLimit.Cost);
+        await Assert.That(host.Requests.Count).IsEqualTo(1);
+    }
+
+    [Test]
+    public async Task ReachingBudgetBetweenStreamUpdatesStopsDeliveryImmediatelyAsync()
+    {
+        await using var host = await ModelHost.StartAsync(s => s.Responds("first second", "first", " second"));
+        decimal spent = 0;
+        using var client = new FreeHandChatClient(host.OpenAI(), ModelHost.Settings() with
+        {
+            CostLimitUsd = .01m,
+            ReadCostUsd = () => spent
+        });
+        var text = new System.Text.StringBuilder();
+        var failure = await Assert.That(async () =>
+        {
+            await foreach (var update in client.GetStreamingResponseAsync("work"))
+            {
+                text.Append(update.Text);
+                if (text.Length > 0) spent = .01m;
+            }
+        }).Throws<FreeHandLimitException>();
+        await Assert.That(failure?.Limit).IsEqualTo(RunLimit.Cost);
+        await Assert.That(text.ToString()).IsEqualTo("first");
+        await Assert.That(host.Requests.Count).IsEqualTo(1);
+    }
+
+    [Test]
+    [Arguments(10)]
+    [Arguments(11)]
+    [Arguments(-1)]
+    public async Task SpentOrInvalidBudgetCannotStartEvenTheFirstRequestAsync(int cents)
+    {
+        await using var host = await ModelHost.StartAsync(s => s.Responds("unreachable"));
+        using var client = new FreeHandChatClient(host.OpenAI(), ModelHost.Settings() with
+        {
+            CostLimitUsd = .10m,
+            ReadCostUsd = () => cents / 100m
+        });
+        var failure = await Assert.That(async () => await client.GetResponseAsync("work")).Throws<FreeHandLimitException>();
+        await Assert.That(failure?.Limit).IsEqualTo(RunLimit.Cost);
+        await Assert.That(host.Requests.Count).IsEqualTo(0);
+    }
+
+    [Test]
     public async Task DeadlineCancelsActiveHttpRequestAsync()
     {
         var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();

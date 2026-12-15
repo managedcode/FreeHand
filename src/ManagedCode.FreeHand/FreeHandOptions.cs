@@ -24,7 +24,10 @@ public sealed record FreeHandOptions
     public int? ContextWindow { get; init; }
     public TimeSpan? TimeLimit { get; init; }
     public decimal? CostLimitUsd { get; init; }
+    /// <summary>Cumulative billed cost. An unknown or negative amount cannot authorize a priced run.</summary>
     public Func<decimal>? ReadCostUsd { get; init; }
+    /// <summary>Signal from the billing host to interrupt a pending provider call as soon as the budget is spent.</summary>
+    public CancellationToken CostLimitReached { get; init; }
     public TimeProvider Clock { get; init; } = TimeProvider.System;
     public IRequestPolicy? Provider { get; init; }
 #pragma warning disable MAAI001 // AgentFileStore is an experimental Agent Framework abstraction.
