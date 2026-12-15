@@ -174,8 +174,9 @@ public sealed class AgentTests
     [Test]
     public async Task SilentCompletionEndsOneTurnAndKeepsTheSessionUsableAsync()
     {
+        const string silentTool = "finish_silently";
         await using var host = await ModelHost.StartAsync(s => s
-            .CallsTool("finish_silently", "{}", "call_done")
+            .CallsTool(silentTool, "{}", "call_done")
             .Responds("Your order ships tomorrow."));
         using var model = host.OpenAI();
         var options = Harness();
@@ -185,13 +186,15 @@ public sealed class AgentTests
             FunctionInvokingChatClient.CurrentContext!.Terminate = true;
             silentCompletions++;
             return "Completed without a customer message.";
-        }, "finish_silently", "End this exchange without contacting the customer.")];
+        }, silentTool, "End this exchange without contacting the customer.")];
         var agent = model.AsFreeHandAgent(options, ModelHost.Settings());
         var session = await agent.CreateSessionAsync();
         var done = await agent.RunAsync("Thank you, that is all.", session);
         await Assert.That(silentCompletions).IsEqualTo(1);
         await Assert.That(host.Requests.Count).IsEqualTo(1);
-        await Assert.That(host.Requests.Single()).Contains("use the silent completion tool");
+        using var request = JsonDocument.Parse(host.Requests.Single());
+        var tools = request.RootElement.GetProperty("tools").EnumerateArray();
+        await Assert.That(tools.Any(tool => tool.GetProperty("function").GetProperty("name").GetString() == silentTool)).IsTrue();
         await Assert.That(done.Text).IsEqualTo(string.Empty);
 
         var next = await agent.RunAsync("Thanks, when does the order ship?", session);
