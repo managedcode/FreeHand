@@ -172,6 +172,35 @@ public sealed class AgentTests
     }
 
     [Test]
+    public async Task SilentCompletionEndsOneTurnAndKeepsTheSessionUsableAsync()
+    {
+        await using var host = await ModelHost.StartAsync(s => s
+            .CallsTool("finish_silently", "{}", "call_done")
+            .Responds("Your order ships tomorrow."));
+        using var model = host.OpenAI();
+        var options = Harness();
+        var silentCompletions = 0;
+        options.ChatOptions!.Tools = [AIFunctionFactory.Create(() =>
+        {
+            FunctionInvokingChatClient.CurrentContext!.Terminate = true;
+            silentCompletions++;
+            return "Completed without a customer message.";
+        }, "finish_silently", "End this exchange without contacting the customer.")];
+        var agent = model.AsFreeHandAgent(options, ModelHost.Settings());
+        var session = await agent.CreateSessionAsync();
+        var done = await agent.RunAsync("Thank you, that is all.", session);
+        await Assert.That(silentCompletions).IsEqualTo(1);
+        await Assert.That(host.Requests.Count).IsEqualTo(1);
+        await Assert.That(host.Requests.Single()).Contains("use the silent completion tool");
+        await Assert.That(done.Text).IsEqualTo(string.Empty);
+
+        var next = await agent.RunAsync("Thanks, when does the order ship?", session);
+        await Assert.That(next.Text).Contains("tomorrow");
+        await Assert.That(silentCompletions).IsEqualTo(1);
+        await Assert.That(host.Requests.Count).IsEqualTo(2);
+    }
+
+    [Test]
     [Arguments((string?)null)]
     [Arguments("Use the configured service desk workflow.")]
     [Arguments("")]
