@@ -27,6 +27,9 @@ internal sealed class RunContext(FreeHandOptions options, RunMeter meter, string
 
     internal IEnumerable<AITool> Tools()
     {
+        if (options.SharedContext is { } reader)
+            foreach (var tool in new SharedContextTools(reader, meter).Create(options.AllowSharing))
+                yield return tool;
         if (!options.AllowContextEditing) yield break;
         yield return AIFunctionFactory.Create(ListEditable, "context_list",
             "List older assistant notes available to shorten in the working context.");

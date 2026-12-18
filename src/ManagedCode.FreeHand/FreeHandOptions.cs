@@ -40,7 +40,14 @@ public sealed record FreeHandOptions
     /// Agent Framework session, whose compaction state keeps the summary for later requests.</summary>
     public bool RecoverOverflow { get; init; } = true;
     public Func<RunEvent, CancellationToken, ValueTask>? ObserveAsync { get; init; }
+    /// <summary>Optional, already scoped peer context. Read access alone never exposes the publication tool.</summary>
+    public ISharedContextReader? SharedContext { get; init; }
+    public bool AllowSharing { get; init; }
+    /// <summary>Opt in to a warning as a fraction of any configured request, time or monetary limit.</summary>
+    public decimal? WrapUpFraction { get; init; }
     public bool AllowContextEditing { get; init; }
+    /// <summary>Optional additional allowance shared by multiple clients, including summaries and retries.</summary>
+    public FreeHandRequestBudget? SharedRequests { get; init; }
     public int MaxRequests { get; init; } = 64;
 }
 

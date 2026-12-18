@@ -29,11 +29,25 @@ internal sealed class RunMeter(FreeHandOptions options)
         throw new FreeHandLimitException(RunLimit.Cost);
     }
 
+    internal CancellationTokenSource? Deadline()
+    {
+        if (options.TimeLimit is not { } limit) return null;
+        var remaining = limit - options.Clock.GetElapsedTime(_start);
+        if (remaining <= TimeSpan.Zero) throw new FreeHandLimitException(RunLimit.Time);
+        return new(remaining, options.Clock);
+    }
+
+    internal CancellationTokenSource? Link(CancellationToken caller, CancellationTokenSource? timeout) =>
+        options.CostLimitReached.CanBeCanceled || timeout is not null
+            ? CancellationTokenSource.CreateLinkedTokenSource(caller, options.CostLimitReached, timeout?.Token ?? default)
+            : null;
+
     internal void Begin()
     {
         CheckCost();
         if (_requests >= options.MaxRequests) throw new FreeHandLimitException(RunLimit.Requests);
         if (options.TimeLimit is { } time && Usage.Elapsed >= time) throw new FreeHandLimitException(RunLimit.Time);
+        options.SharedRequests?.Acquire();
         _requests++;
     }
 
@@ -61,7 +75,12 @@ internal sealed class RunMeter(FreeHandOptions options)
         string timeLimit = options.TimeLimit is { } limit ? Number((decimal)limit.TotalSeconds) : "-";
         string price = options.ReadCostUsd is null ? "" :
             $" USD {Number(current.CostUsd)}/{(options.CostLimitUsd is null ? "-" : Number(options.CostLimitUsd))}.";
+        var wrapUp = options.WrapUpFraction is { } fraction &&
+            (_requests >= fraction * options.MaxRequests ||
+             options.SharedRequests is { } shared && shared.Used >= fraction * shared.Maximum ||
+             options.CostLimitUsd is { } cap && current.CostUsd >= fraction * cap ||
+             options.TimeLimit is { } duration && current.Elapsed.Ticks >= fraction * duration.Ticks);
         return $"[Step {_requests}/{options.MaxRequests}. Last context {_last}/{Number(options.ContextWindow)}. " +
-            $"Tokens {_total} ({current.CachedInput} cached).{price} Seconds {time}/{timeLimit}.]";
+            $"Tokens {_total} ({current.CachedInput} cached).{price} Seconds {time}/{timeLimit}.{(wrapUp ? FreeHandInstructions.WrapUp : string.Empty)}]";
     }
 }

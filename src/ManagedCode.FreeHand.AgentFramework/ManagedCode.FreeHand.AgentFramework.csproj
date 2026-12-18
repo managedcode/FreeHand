@@ -1,10 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <Description>Microsoft Agent Framework HarnessAgent extensions for FreeHand recovery, saved outputs and run budgets.</Description>
+    <Description>Microsoft Agent Framework HarnessAgent extensions for FreeHand recovery, shared findings, budgets and workflow orchestration.</Description>
     <IsPackable>true</IsPackable>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Agents.AI.Harness" />
+    <PackageReference Include="Microsoft.Agents.AI.Workflows" />
     <ProjectReference Include="../ManagedCode.FreeHand/ManagedCode.FreeHand.csproj" />
 
   </ItemGroup>

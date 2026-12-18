@@ -133,6 +133,67 @@ FreeHand never changes the tools a request carries.
   Leave sensitive data disabled. Use `ObserveAsync` for structured per-request events.
   `Completed` describes a model step. The host owns the final task outcome.
 
+## Orchestrate a team
+
+The AgentFramework package uses the [Microsoft Agent Framework workflow builders](https://learn.microsoft.com/en-us/agent-framework/workflows/orchestrations/).
+Supply a new team per run. Set stable, unique `Id` and `Name` values on the harness options. Give each
+participant only its authorized model, tools, file store, skills and shared context. A team adds an
+agent-specific cache and recovery scope and one provider request limit across all members. A retry or
+overflow summary also consumes a request. Per-member request limits remain in force. To enforce a single
+money limit, pass the same authoritative cost reader, cap and cancellation signal to each member.
+The host owns the model clients and any persistent checkpoints.
+
+```csharp
+using Microsoft.Agents.AI.Workflows;
+
+// readerOptions.Id = "reader", reviewerOptions.Id = "reviewer"
+var team = new FreeHandTeam(12, [
+    new FreeHandParticipant(readerModel, readerOptions, readerRun),
+    new FreeHandParticipant(reviewerModel, reviewerOptions, reviewerRun)
+]);
+var workflow = team.Sequential().Build();
+var agent = workflow.AsAIAgent(executionEnvironment: InProcessExecution.Concurrent);
+var response = await agent.RunAsync(question, await agent.CreateSessionAsync());
+```
+
+Select one builder for the run. The returned MAF builder supports its native configuration, events,
+human approvals and checkpointing. Use `team["reviewer"]` to reference an agent on a builder.
+
+| Builder | Behavior |
+| --- | --- |
+| `team.Sequential()` | Send each agent's output to the next. The original conversation stays with the first agent by default. |
+| `team.Concurrent()` | Send the same authorized input to independent agents. Use MAF's `WithAggregator` to combine outputs. |
+| `team.Handoff("reader", "reviewer")` | Allow the reader to transfer control to the reviewer. Native MAF filters tool calls and results. Add any further routes explicitly with `WithHandoff`. |
+| `team.GroupChat(maxTurns: 4)` | Share a conversation using MAF's bounded round-robin manager. |
+| `team.Magentic("reader", maxRounds: 3)` | Let the designated manager plan, delegate to the remaining members and synthesize the result. MAF requires plan approval by default. |
+
+Magentic returns the manager's synthesis as a workflow output. For agent hosting, use
+`team.Magentic("reader", maxRounds: 3).Build().AsAIAgent(includeWorkflowOutputsInResponse: true)`.
+A plan review arrives as a function call. Present it to the authorized reviewer and resume the same
+session with a `FunctionResultContent` carrying the matching call ID and the reviewer's
+`MagenticPlanReviewResponse`. Only choose `RequirePlanSignoff(false)` when the host explicitly allows
+unattended planning. For direct workflow execution, read the final `WorkflowOutputEvent`.
+
+Treat messages passed between agents as shared data. Only use shared conversation modes when every
+participant may see the content. Use a fresh session with a selected finding for a narrower transfer.
+
+## Shared findings and handoff
+
+Supply an authorized, run-scoped `ISharedContextReader` as `FreeHandOptions.SharedContext` for
+`shared_read` and `shared_unfold`. To enable `shared_publish`, explicitly set `AllowSharing` and supply
+an `ISharedContextWriter`. The host controls access, pages, storage, revision checks, evidence
+verification, deduplication and claim expiry. Keep file and database tools on their native providers.
+A finding cannot change an assignment or approve an effect. Host operations receive the caller's
+cancellation, remaining deadline and budget signal. Check that token before committing a change.
+
+Combine `FreeHandInstructions.Handoff` with the host's instructions. After an accepted checkpoint,
+the host can close the old session and call `successor.StartFromHandoffAsync(reader, key, token)`.
+Pass its evidence before the new user request to the returned fresh session. The host must preserve
+the authoritative remaining limits and effect receipts. Re-authorize both the successor and the
+checkpoint. Keep MAF's own `BackgroundAgents` and session cleanup. No additional scheduler runs here.
+Set `WrapUpFraction` between zero and one to add a reminder to local progress messages near a limit.
+Hard limits are unchanged.
+
 ## Optional local worker commands
 
 `WorkerCommands` adds per-run background jobs, status checks and timeout selection to a host's

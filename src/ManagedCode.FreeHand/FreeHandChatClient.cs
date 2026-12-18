@@ -23,6 +23,10 @@ public sealed class FreeHandChatClient : DelegatingChatClient
         ArgumentNullException.ThrowIfNull(options);
         ArgumentException.ThrowIfNullOrWhiteSpace(options.SessionScope);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxRequests);
+        if (options.WrapUpFraction is <= 0 or >= 1)
+            throw new ArgumentOutOfRangeException(nameof(options), "WrapUpFraction must be greater than zero and less than one.");
+        if (options.AllowSharing && options.SharedContext is not ISharedContextWriter)
+            throw new ArgumentException("Sharing requires an authorized writer.", nameof(options));
         ArgumentOutOfRangeException.ThrowIfLessThan(options.OutputCharacters, 256);
         if (options.TimeLimit <= TimeSpan.Zero || options.CostLimitUsd <= 0 || options.ContextWindow <= 0)
             throw new ArgumentOutOfRangeException(nameof(options));
@@ -50,10 +54,9 @@ public sealed class FreeHandChatClient : DelegatingChatClient
     private async IAsyncEnumerable<ChatResponseUpdate> RunAsync(IEnumerable<ChatMessage> input,
         ChatOptions? options, bool stream, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        using var timeout = Deadline();
+        using var timeout = _meter.Deadline();
         var budget = _options.CostLimitReached;
-        using var linked = budget.CanBeCanceled || timeout is not null
-            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, budget, timeout?.Token ?? default) : null;
+        using var linked = _meter.Link(cancellationToken, timeout);
         var token = linked?.Token ?? cancellationToken;
         string? failureCode = null;
         var completed = false;
@@ -89,14 +92,6 @@ public sealed class FreeHandChatClient : DelegatingChatClient
                 cancellationToken.IsCancellationRequested ? RunEventKind.Cancelled : RunEventKind.Failed;
             await _meter.NotifyAsync(status, CancellationToken.None, failureCode);
         }
-    }
-
-    private CancellationTokenSource? Deadline()
-    {
-        if (_options.TimeLimit is not { } limit) return null;
-        var remaining = limit - Usage.Elapsed;
-        if (remaining <= TimeSpan.Zero) throw new FreeHandLimitException(RunLimit.Time);
-        return new(remaining, _options.Clock);
     }
 
     private async IAsyncEnumerable<ChatResponseUpdate> ExecuteAsync(List<ChatMessage> input,
